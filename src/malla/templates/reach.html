@@ -99,10 +99,11 @@
     </div>
 </div>
 
-{% if reach.node_position %}
+{% set has_map = reach.node_position or reach.gateways | selectattr('lat') | list | length > 0 %}
+{% if has_map %}
 <div class="reach-section">
     <h6>Reach map</h6>
-    <div class="hint">Bubble size: share of this node's packets the gateway hears. Colour: median hop depth. Dashed ring: the distance band of direct (0–1 hop) listeners.</div>
+    <div class="hint">Bubble size: share of this node's packets the gateway hears. Colour: hop depth (green = direct, red = deep). Faint lines: gateway to its likely relay, coloured by the same scale.</div>
     <div id="reachMap"></div>
 </div>
 {% endif %}
@@ -152,24 +153,12 @@
         </table>
         </div>
     </div>
-    <div class="reach-section">
-        <h6>How deep it travels</h6>
-        <div class="hint">Share of reception observations at each hop count, with average SNR per depth — the cost of every extra hop is visible in the signal.</div>
-        <table class="table table-sm gw-table">
-            <thead><tr><th>Hops</th><th>Observations</th><th></th><th>Share</th><th>SNR</th></tr></thead>
-            <tbody>
-                {% for h in reach.hops %}
-                <tr>
-                    <td class="reach-mono">{{ h.hops }}</td>
-                    <td class="reach-mono">{{ h.obs }}</td>
-                    <td style="min-width:100px"><span class="hop-bar bg-info" style="width: {{ [h.pct / 2, 100] | min }}px"></span></td>
-                    <td class="reach-mono">{{ h.pct }}%</td>
-                    <td class="reach-mono">{{ (h.avg_snr ~ ' dB') if h.avg_snr is not none else '—' }}</td>
-                </tr>
-                {% endfor %}
-            </tbody>
-        </table>
-    </div>
+</div>
+
+<div class="reach-section">
+    <h6>How deep it travels</h6>
+    <div class="hint">Share of reception observations at each hop count, with average SNR per depth — the cost of every extra hop is visible in the signal.</div>
+    <div id="reachHops" style="height: 240px;"></div>
 </div>
 
 <div class="reach-section">
@@ -232,6 +221,26 @@ Plotly.newPlot('reachCoverage', [
 ], { ...base, margin: { l: 40, r: 10, t: 8, b: 32 },
      xaxis: { title: 'top-N gateways', dtick: 1, gridcolor: colors.grid },
      yaxis: { title: '% of receptions', range: [0, 105], gridcolor: colors.grid } });
+
+// Hop depth: bars = share of receptions at each hop count (coloured by the
+// same linear scale as the map), line = average SNR at that depth.
+const hopMaxColor = Math.max(4, ...reach.hops.map(h => h.hops));
+const hopScaleColor = h => {
+    const t = Math.min(1, h / hopMaxColor);
+    const lp = (a, b, tt) => Math.round(a + (b - a) * tt);
+    if (t <= 0.5) return `rgb(${lp(25, 253, t * 2)},${lp(135, 126, t * 2)},${lp(84, 20, t * 2)})`;
+    return `rgb(${lp(253, 220, (t - 0.5) * 2)},${lp(126, 53, (t - 0.5) * 2)},${lp(20, 69, (t - 0.5) * 2)})`;
+};
+Plotly.newPlot('reachHops', [
+    { x: reach.hops.map(h => h.hops), y: reach.hops.map(h => h.pct), name: 'share of receptions',
+      type: 'bar', marker: { color: reach.hops.map(h => hopScaleColor(h.hops)) } },
+    { x: reach.hops.map(h => h.hops), y: reach.hops.map(h => h.avg_snr), name: 'avg SNR (dB)',
+      type: 'scatter', mode: 'lines+markers', line: { color: colors.info }, yaxis: 'y2' },
+], { ...base, margin: { l: 40, r: 44, t: 8, b: 32 },
+     xaxis: { title: 'hops', dtick: 1, gridcolor: colors.grid },
+     yaxis: { title: '% of receptions', gridcolor: colors.grid },
+     yaxis2: { title: 'avg SNR (dB)', overlaying: 'y', side: 'right' },
+     showlegend: true, legend: { orientation: 'h', y: 1.18 } });
 
 const hours = Array.from({ length: 24 }, (_, h) => h);
 const hourlyMap = Object.fromEntries(reach.hourly.map(h => [h.hour, h]));
@@ -298,7 +307,7 @@ Plotly.newPlot('reachHourly', [
 })();
 {% endif %}
 
-{% if reach.node_position and reach.total_packets > 0 %}
+{% if reach.total_packets > 0 and (reach.node_position or reach.gateways | selectattr('lat') | list | length > 0) %}
 (function reachMap() {
     const nodePos = reach.node_position;
     const gws = reach.gateways.filter(g => g.lat != null && g.lon != null);
@@ -306,8 +315,18 @@ Plotly.newPlot('reachHourly', [
     const map = L.map('reachMap', {...window.openFreeMapLeafletMapOptions});
     const overlay = createOpenFreeMapOverlay();
     if (overlay) overlay.addTo(map);
-    const bounds = [[nodePos[0], nodePos[1]]];
-    const hopColor = h => h == null ? '#8a8a8a' : (h <= 1 ? '#198754' : h <= 3 ? '#fd7e14' : '#dc3545');
+    const bounds = [];
+    if (nodePos) bounds.push(nodePos);
+    // Escala lineal de color por hops: 0 -> verde, maxHops -> rojo, con
+    // paso por naranja a mitad. maxHops es el peor promedio observado (min 4).
+    const maxHops = Math.max(4, ...gws.map(g => g.avg_hops ?? 0));
+    const lerp = (a, b, t) => Math.round(a + (b - a) * t);
+    const hopColor = h => {
+        if (h == null) return '#8a8a8a';
+        const t = Math.min(1, h / maxHops);
+        if (t <= 0.5) return `rgb(${lerp(25, 253, t * 2)},${lerp(135, 126, t * 2)},${lerp(84, 20, t * 2)})`;
+        return `rgb(${lerp(253, 220, (t - 0.5) * 2)},${lerp(126, 53, (t - 0.5) * 2)},${lerp(20, 69, (t - 0.5) * 2)})`;
+    };
     // Radio proporcional a la raíz del % de paquetes oídos (área ~ share).
     const radius = pct => 6 + 2.2 * Math.sqrt(pct);
     gws.forEach(g => {
@@ -319,26 +338,58 @@ Plotly.newPlot('reachHourly', [
         }).addTo(map)
           .bindPopup(`<b>${g.name || g.gateway_id}</b><br>${g.pct}% of packets · ${g.avg_hops ?? '?'} hops · ${g.distance_km ?? '?'} km`);
         // Enlace visual nodo->gateway para los oyentes significativos.
-        if (g.pct >= 1) {
-            L.polyline([[nodePos[0], nodePos[1]], [g.lat, g.lon]], {
+        if (nodePos && g.pct >= 1) {
+            L.polyline([nodePos, [g.lat, g.lon]], {
                 weight: Math.max(1, g.pct / 12), opacity: 0.25, color: '#6c757d'
             }).addTo(map);
         }
+        // Cadena de relay: gateway -> candidato con posición conocida.
+        (g.relay_candidates || []).forEach(c => {
+            if (c.lat == null || c.lon == null) return;
+            bounds.push([c.lat, c.lon]);
+            L.polyline([[g.lat, g.lon], [c.lat, c.lon]], {
+                weight: 1.5, opacity: 0.5, color: hopColor(g.avg_hops), dashArray: '4 4'
+            }).addTo(map)
+              .bindPopup(`<b>${g.name || g.gateway_id}</b> → <b>${c.short_name || c.node_name}</b><br>${c.obs} packet${c.obs === 1 ? '' : 's'} carried this relay byte`);
+            L.circleMarker([c.lat, c.lon], {
+                radius: 4, weight: 1, color: hopColor(g.avg_hops),
+                fillColor: hopColor(g.avg_hops), fillOpacity: 0.8
+            }).addTo(map)
+              .bindPopup(`<b>${c.node_name || c.hex_id}</b><br>likely relay for ${g.name || g.gateway_id}`);
+        });
     });
-    L.circleMarker([nodePos[0], nodePos[1]], {
-        radius: 8, weight: 2, color: 'var(--bs-primary, #0d6efd)',
-        fillColor: 'var(--bs-primary, #0d6efd)', fillOpacity: 0.9
-    }).addTo(map).bindPopup(`<b>{{ node.node_name | e }}</b><br>this node`);
+    if (nodePos) {
+        L.circleMarker(nodePos, {
+            radius: 8, weight: 2, color: 'var(--bs-primary, #0d6efd)',
+            fillColor: 'var(--bs-primary, #0d6efd)', fillOpacity: 0.9
+        }).addTo(map).bindPopup(`<b>{{ node.node_name | e }}</b><br>this node`);
+    }
     const legend = L.control({position: 'bottomright'});
     legend.onAdd = () => {
         const d = L.DomUtil.create('div', 'reach-map-legend');
-        d.innerHTML = '<span class="sw" style="background:#198754"></span>0–1 hop' +
-            '<span class="sw" style="background:#fd7e14"></span>2–3 hops' +
-            '<span class="sw" style="background:#dc3545"></span>4+ hops' +
-            '<br>bubble size = share heard';
+        // Gradiente CSS con la misma interpolación que hopColor.
+        const stops = [0, .25, .5, .75, 1].map(t => `${hopColor(t * maxHops)} ${Math.round(t * 100)}%`).join(',');
+        d.innerHTML = '<div>avg hops</div>' +
+            `<div style="height:8px;width:140px;border-radius:4px;background:linear-gradient(to right, ${stops})"></div>` +
+            `<div style="display:flex;justify-content:space-between"><span>0</span><span>${maxHops}</span></div>` +
+            '<div style="margin-top:2px">bubble = share heard · dashed = relay link</div>';
         return d;
     };
     legend.addTo(map);
+    // Chip de profundidad media: hops típicos a los que el nodo es escuchado,
+    // ponderado por observaciones.
+    const hopObs = reach.hops || [];
+    const totObs = hopObs.reduce((s, h) => s + h.obs, 0);
+    if (totObs > 0) {
+        const weighted = hopObs.reduce((s, h) => s + h.hops * h.obs, 0) / totObs;
+        const chip = L.control({position: 'topleft'});
+        chip.onAdd = () => {
+            const d = L.DomUtil.create('div', 'reach-map-legend');
+            d.innerHTML = `<b>${weighted.toFixed(2)} hops</b> avg depth · ${totObs} reception${totObs === 1 ? '' : 's'}`;
+            return d;
+        };
+        chip.addTo(map);
+    }
     map.fitBounds(bounds, {padding: [30, 30]});
 })();
 {% endif %}

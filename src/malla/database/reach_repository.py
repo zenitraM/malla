@@ -28,7 +28,6 @@ from typing import Any
 
 from ..utils.geo_utils import calculate_distance
 from .connection import get_db_connection
-from .repositories import NodeRepository
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +56,11 @@ REACHABLE_PORTNUMS = (
 
 MAX_HOP_DEPTH = 7
 MAX_GATEWAY_ROWS = 60
+# Relay-chain resolution caps: at most this many (gateway, relay byte) pairs
+# are resolved per request, and at most this many candidate relays are kept
+# per pair. Keeps the busy-gateway scans bounded.
+MAX_RELAY_PAIRS = 180
+MAX_RELAY_CANDIDATES = 3
 
 
 def _retention_cap_days() -> int:
@@ -195,6 +199,10 @@ def get_node_reach(node_id: int, days: int = DEFAULT_WINDOW_DAYS) -> dict[str, A
         # carried when that gateway heard them, resolved to nodes the gateway
         # received directly whose id ends in that byte. This exposes the likely
         # last-hop relays so operators can build relay chains.
+        #
+        # Pairs are capped to the most-observed ones: resolving a pair means
+        # scanning that gateway's direct receptions, which for busy gateways is
+        # the single most expensive step of this page.
         relay_pair_rows = cur.execute(
             f"""
             SELECT p.gateway_id, p.relay_node & 0xFF AS relay_byte,
@@ -206,33 +214,75 @@ def get_node_reach(node_id: int, days: int = DEFAULT_WINDOW_DAYS) -> dict[str, A
               AND p.relay_node IS NOT NULL AND p.relay_node != 0
             GROUP BY p.gateway_id, relay_byte
             ORDER BY obs DESC
+            LIMIT {MAX_RELAY_PAIRS}
             """,
             {"node": node_id, "since": since},
         ).fetchall()
 
         relay_by_gateway: dict[str, list[dict[str, Any]]] = {}
         if relay_pair_rows:
-            pairs = [
-                (int(str(gid).lstrip("!"), 16), int(relay_byte))
-                for gid, relay_byte, _ in relay_pair_rows
-                if str(gid).startswith("!")
-            ]
-            resolved = NodeRepository.get_relay_node_candidates_for_pairs(
-                pairs, cursor=cur
-            )
+            bytes_by_gateway: dict[str, set[int]] = defaultdict(set)
+            obs_by_pair: dict[tuple[str, int], int] = {}
             for gid, relay_byte, obs in relay_pair_rows:
-                try:
-                    gw_int = int(str(gid).lstrip("!"), 16)
-                except ValueError:
-                    continue
-                candidates = resolved.get(gw_int, {}).get(int(relay_byte), [])
-                if not candidates:
-                    continue
-                entry = relay_by_gateway.setdefault(gid, [])
-                for cand in candidates[:3]:
-                    cand = dict(cand)
-                    cand["obs"] = obs
-                    entry.append(cand)
+                bytes_by_gateway[gid].add(int(relay_byte))
+                obs_by_pair[(gid, int(relay_byte))] = obs
+            for gid, wanted_bytes in bytes_by_gateway.items():
+                byte_list = sorted(wanted_bytes)
+                byte_placeholders = ",".join("?" for _ in byte_list)
+                direct_rows = cur.execute(
+                    f"""
+                    SELECT from_node_id, from_node_id & 0xFF AS byte
+                    FROM packet_history
+                    INDEXED BY idx_packet_history_direct_gateway_lastbyte
+                    WHERE gateway_id = ?
+                      AND (from_node_id & 0xFF) IN ({byte_placeholders})
+                      AND hop_start = hop_limit
+                      AND from_node_id IS NOT NULL
+                    """,
+                    [gid, *byte_list],
+                ).fetchall()
+                matched: dict[int, set[int]] = defaultdict(set)
+                for row in direct_rows:
+                    if row["byte"] in wanted_bytes:
+                        matched[row["byte"]].add(row["from_node_id"])
+                for relay_byte, node_ids in matched.items():
+                    entry = relay_by_gateway.setdefault(gid, [])
+                    for node_id in sorted(node_ids)[:MAX_RELAY_CANDIDATES]:
+                        entry.append(
+                            {
+                                "node_id": node_id,
+                                "hex_id": f"!{node_id:08x}",
+                                "last_byte": f"{node_id & 0xFF:02x}",
+                                "obs": obs_by_pair[(gid, relay_byte)],
+                            }
+                        )
+
+        # Names and positions for every relay candidate, so the table can link
+        # them and the map can draw the gateway -> likely-relay edges.
+        cand_ids = list(
+            {c["node_id"] for cands in relay_by_gateway.values() for c in cands}
+        )
+        cand_names: dict[int, tuple[str | None, str | None]] = {}
+        if cand_ids:
+            id_placeholders = ",".join("?" for _ in cand_ids)
+            name_rows = cur.execute(
+                f"""
+                SELECT node_id, long_name, short_name
+                FROM node_info WHERE node_id IN ({id_placeholders})
+                """,
+                cand_ids,
+            ).fetchall()
+            cand_names = {
+                r["node_id"]: (r["long_name"], r["short_name"]) for r in name_rows
+            }
+        cand_positions = _resolve_node_id_positions(cur, cand_ids) if cand_ids else {}
+        for cands in relay_by_gateway.values():
+            for c in cands:
+                long_name, short_name = cand_names.get(c["node_id"], (None, None))
+                c["node_name"] = long_name or c["hex_id"]
+                c["short_name"] = short_name or c["hex_id"][-4:]
+                pos = cand_positions.get(c["node_id"])
+                c["lat"], c["lon"] = pos if pos else (None, None)
 
         gateway_ids = [gid for gid, *_ in gateway_rows]
         names = _resolve_gateway_names(cur, gateway_ids)
@@ -449,6 +499,25 @@ def _resolve_gateway_positions(
         ints,
     ).fetchall()
     return {r["gid"]: (r["latitude"], r["longitude"]) for r in rows}
+
+
+def _resolve_node_id_positions(
+    cur, node_ids: list[int]
+) -> dict[int, tuple[float, float]]:
+    """Latest known (lat, lon) per decimal node id."""
+    if not node_ids:
+        return {}
+    placeholders = ",".join("?" for _ in node_ids)
+    rows = cur.execute(
+        f"""
+        SELECT node_id, latitude, longitude
+        FROM node_latest_position
+        WHERE node_id IN ({placeholders})
+          AND latitude IS NOT NULL AND longitude IS NOT NULL
+        """,
+        node_ids,
+    ).fetchall()
+    return {r["node_id"]: (r["latitude"], r["longitude"]) for r in rows}
 
 
 def _empty_report(days: int) -> dict[str, Any]:
