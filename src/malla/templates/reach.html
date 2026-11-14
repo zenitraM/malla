@@ -40,10 +40,10 @@
     #reachMap.reach-map-full { height: calc(100vh - 120px); }
     @media (max-width: 900px) { #reachMap { height: 320px; } }
     .reach-marker-tip {
-        background: var(--bs-body-bg); color: var(--bs-body-color);
-        border: 1px solid var(--bs-border-color); border-radius: 4px;
-        box-shadow: 0 1px 3px #0004; font-size: 10px; font-weight: 600;
-        padding: 1px 5px;
+        background: transparent; color: var(--bs-body-color);
+        border: none; border-radius: 0; box-shadow: none;
+        font-size: 9px; font-weight: 700; padding: 0;
+        text-shadow: 0 0 3px var(--bs-body-bg), 0 0 3px var(--bs-body-bg);
     }
     .reach-marker-tip::before { display: none; }
     .reach-map-legend { background: var(--bs-body-bg); padding: 6px 10px; border-radius: 6px; font-size: 11px; box-shadow: 0 1px 4px #0003; }
@@ -113,8 +113,6 @@
     <h6>Reach map</h6>
     <div class="hint">Bubble size: share of this node's packets the gateway hears. Colour: hop depth (green = direct, red = deep). Faint lines: gateway to its likely relay, coloured by the same scale.</div>
     <div id="reachMap"></div>
-    <button type="button" id="reachMapExpand" class="btn btn-sm btn-outline-secondary reach-map-expand"
-            title="Toggle full-screen height">⛶</button>
 </div>
 {% endif %}
 
@@ -360,11 +358,11 @@ Plotly.newPlot('reachHourly', [
             color: hopColor(g.avg_hops), fillColor: hopColor(g.avg_hops),
             fillOpacity: 0.45
         }).addTo(map)
-          .bindTooltip(`${g.short_name || (g.gateway_id || '').slice(-4)} · ${g.avg_hops ?? '?'}h`, {
+          .bindTooltip(`${g.avg_hops != null ? Math.round(g.avg_hops) : '?'}`, {
               permanent: true, direction: 'center', className: 'reach-marker-tip'
           })
           .bindPopup(`<b>${g.name || g.gateway_id}</b><br>` +
-              `<span style="opacity:.65">${g.gateway_id}</span><br>` +
+              `<span style="opacity:.65">${g.gateway_id} · ${g.short_name || ''}</span><br>` +
               `${g.pct}% of packets · ${g.avg_hops ?? '?'} avg hops · ${g.distance_km ?? '?'} km`);
         // Enlace visual nodo->gateway para los oyentes significativos.
         if (nodePos && g.pct >= 1) {
@@ -384,11 +382,8 @@ Plotly.newPlot('reachHourly', [
                 radius: 4, weight: 1, color: hopColor(g.avg_hops),
                 fillColor: hopColor(g.avg_hops), fillOpacity: 0.8
             }).addTo(map)
-              .bindTooltip(`${c.short_name || c.hex_id.slice(-4)}`, {
-                  permanent: true, direction: 'top', className: 'reach-marker-tip'
-              })
               .bindPopup(`<b>${c.node_name || c.hex_id}</b><br>` +
-                  `<span style="opacity:.65">${c.hex_id} · byte 0x${c.last_byte}</span><br>` +
+                  `<span style="opacity:.65">${c.hex_id} · byte 0x${c.last_byte} · ${c.short_name || ''}</span><br>` +
                   `likely relay for ${g.name || g.gateway_id} · ${c.obs} packet${c.obs === 1 ? '' : 's'}`);
         });
     });
@@ -425,15 +420,24 @@ Plotly.newPlot('reachHourly', [
         chip.addTo(map);
     }
     map.fitBounds(bounds, {padding: [30, 30]});
-    // Toggle full-screen height: Leaflet needs invalidateSize after the change.
-    const expandBtn = document.getElementById('reachMapExpand');
-    expandBtn.addEventListener('click', () => {
-        const el = document.getElementById('reachMap');
-        el.classList.toggle('reach-map-full');
-        expandBtn.classList.toggle('btn-primary', el.classList.contains('reach-map-full'));
-        expandBtn.classList.toggle('btn-outline-secondary');
-        setTimeout(() => map.invalidateSize(), 60);
-    });
+    // Toggle full-screen height, button in the map's own top-right corner.
+    const expand = L.control({position: 'topright'});
+    expand.onAdd = () => {
+        const b = L.DomUtil.create('button', 'btn btn-sm btn-outline-secondary');
+        b.innerHTML = '⛶';
+        b.title = 'Toggle full-screen height';
+        b.style.cursor = 'pointer';
+        L.DomEvent.on(b, 'click', (e) => {
+            L.DomEvent.stop(e);
+            const el = document.getElementById('reachMap');
+            el.classList.toggle('reach-map-full');
+            b.classList.toggle('btn-primary', el.classList.contains('reach-map-full'));
+            b.classList.toggle('btn-outline-secondary');
+            setTimeout(() => map.invalidateSize(), 60);
+        });
+        return b;
+    };
+    expand.addTo(map);
 })();
 {% endif %}
 </script>
