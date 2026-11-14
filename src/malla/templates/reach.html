@@ -5,26 +5,13 @@
 
 {% block extra_css %}
 <style>
-    .reach-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 16px; }
-    .reach-card { background: var(--bs-body-bg); border: 1px solid var(--bs-border-color); border-radius: 10px; padding: 14px 18px; }
-    .reach-card .v { font-size: 26px; font-weight: 650; font-variant-numeric: tabular-nums; color: var(--bs-primary); }
-    .reach-card .v small { font-size: 14px; font-weight: 500; color: var(--bs-secondary-color); }
-    .reach-card .l { font-size: 12px; color: var(--bs-secondary-color); }
     .reach-section { background: var(--bs-body-bg); border: 1px solid var(--bs-border-color); border-radius: 10px; padding: 12px 16px; margin-bottom: 16px; }
     .reach-section h6 { margin-bottom: 4px; }
     .reach-section .hint { font-size: 12px; color: var(--bs-secondary-color); margin-bottom: 10px; }
     .reach-grid { display: grid; grid-template-columns: 3fr 2fr; gap: 16px; }
-    .reach-grid-gw { display: grid; grid-template-columns: 5fr 2fr; gap: 16px; }
     @media (max-width: 900px) {
-        .reach-grid, .reach-grid-gw { grid-template-columns: 1fr; }
-        .reach-cards { grid-template-columns: repeat(2, 1fr); gap: 8px; }
-        .reach-card { padding: 10px 12px; }
-        .reach-card .v { font-size: 20px; }
+        .reach-grid { grid-template-columns: 1fr; }
         .reach-section { padding: 10px 12px; }
-    }
-    @media (max-width: 480px) {
-        .reach-cards { grid-template-columns: 1fr 1fr; }
-        .reach-card .v small { font-size: 11px; }
     }
     .gw-scroll { max-height: 420px; overflow-y: auto; border: 1px solid var(--bs-border-color); border-radius: 6px; }
     .gw-scroll thead th { position: sticky; top: 0; background: var(--bs-body-bg); z-index: 1; }
@@ -51,7 +38,15 @@
 {% endblock %}
 
 {% block content %}
-<div class="d-flex align-items-baseline justify-content-between flex-wrap mb-2">
+<div class="container mt-4">
+<nav aria-label="breadcrumb">
+    <ol class="breadcrumb small mb-2">
+        <li class="breadcrumb-item"><a href="/">Home</a></li>
+        <li class="breadcrumb-item"><a href="/nodes">Nodes</a></li>
+        <li class="breadcrumb-item"><a href="{{ url_for('node.node_detail', node_id=node.node_id) }}">{{ node.node_name }}</a></li>
+        <li class="breadcrumb-item active" aria-current="page">Reach</li>
+    </ol>
+</nav>
     <h4 class="mb-0">Node reach — {{ node.node_name }}</h4>
         <div class="btn-group btn-group-sm" role="group" aria-label="Window">
         {% set max_days = reach.retention_days or 30 %}
@@ -70,21 +65,68 @@
 <div class="alert alert-secondary">No reachable transmissions from this node in the last {{ reach.window_days }} days.</div>
 {% else %}
 
-<div class="reach-cards">
-    <div class="reach-card"><div class="v">{{ reach.total_packets }}</div><div class="l">packets analysed</div></div>
-    <div class="reach-card"><div class="v">{{ reach.unique_gateways }}</div><div class="l">distinct gateways heard it</div></div>
-    <div class="reach-card"><div class="v">{{ reach.median_reach }}<small> gw</small></div><div class="l">median audience / packet</div></div>
-    <div class="reach-card"><div class="v">{{ reach.robust_pct }}%</div><div class="l">packets heard by ≥ {{ reach.robust_threshold }} gw <span class="text-secondary">(this node's Q1)</span></div></div>
-    <div class="reach-card"><div class="v">{{ reach.wide_pct }}%</div><div class="l">packets heard by ≥ {{ reach.wide_threshold }} gw <span class="text-secondary">(Q3)</span></div></div>
+<div class="row g-3 mb-4">
+    <div class="col-6 col-md-3">
+        <div class="stat-tile h-100">
+            <span class="stat-icon" aria-hidden="true"><i class="bi bi-envelope-paper"></i></span>
+            <div class="stat-label">Packets analysed</div>
+            <div class="stat-value">{{ reach.total_packets }}</div>
+        </div>
+    </div>
+    <div class="col-6 col-md-3">
+        <div class="stat-tile h-100">
+            <span class="stat-icon" aria-hidden="true"><i class="bi bi-router"></i></span>
+            <div class="stat-label">Distinct gateways</div>
+            <div class="stat-value">{{ reach.unique_gateways }}</div>
+        </div>
+    </div>
+    <div class="col-6 col-md-3">
+        <div class="stat-tile h-100">
+            <span class="stat-icon" aria-hidden="true"><i class="bi bi-reception-4"></i></span>
+            <div class="stat-label">Median audience / packet</div>
+            <div class="stat-value">{{ reach.median_reach }}<span class="stat-hint d-inline ms-1">gw</span></div>
+        </div>
+    </div>
+    <div class="col-6 col-md-3">
+        <div class="stat-tile h-100">
+            <span class="stat-icon" aria-hidden="true"><i class="bi bi-people"></i></span>
+            <div class="stat-label">Heard by ≥ {{ reach.robust_threshold }} gw (Q1)</div>
+            <div class="stat-value">{{ reach.robust_pct }}%</div>
+        </div>
+    </div>
 </div>
 
-<div class="reach-cards">
-    <div class="reach-card"><div class="v">{{ reach.best_day.median_reach|int }}<small> gw</small></div><div class="l">best day (median) — d{{ reach.best_day.day - reach.timeline[-1].day }}</div></div>
-    <div class="reach-card"><div class="v">{{ reach.worst_day.median_reach|int }}<small> gw</small></div><div class="l">worst day (median) — d{{ reach.worst_day.day - reach.timeline[-1].day }}</div></div>
+<div class="row g-3 mb-4">
+    <div class="col-6 col-md-3">
+        <div class="stat-tile h-100">
+            <span class="stat-icon" aria-hidden="true"><i class="bi bi-graph-up-arrow"></i></span>
+            <div class="stat-label">Best day (median)</div>
+            <div class="stat-value">{{ reach.best_day.median_reach|int }}<span class="stat-hint d-inline ms-1">gw</span></div>
+        </div>
+    </div>
+    <div class="col-6 col-md-3">
+        <div class="stat-tile h-100">
+            <span class="stat-icon" aria-hidden="true"><i class="bi bi-graph-down-arrow"></i></span>
+            <div class="stat-label">Worst day (median)</div>
+            <div class="stat-value">{{ reach.worst_day.median_reach|int }}<span class="stat-hint d-inline ms-1">gw</span></div>
+        </div>
+    </div>
     {% set direct_pcts = reach.hops[0:2] | map(attribute='pct') | list %}
-    <div class="reach-card"><div class="v">{{ direct_pcts | sum }}%</div><div class="l">receptions direct (0–1 hop)</div></div>
+    <div class="col-6 col-md-3">
+        <div class="stat-tile h-100">
+            <span class="stat-icon" aria-hidden="true"><i class="bi bi-broadcast-pin"></i></span>
+            <div class="stat-label">Direct receptions (0–1 hop)</div>
+            <div class="stat-value">{{ direct_pcts | sum }}%</div>
+        </div>
+    </div>
     {% set with_dist = reach.gateways | selectattr('distance_km', 'none') | list | length %}
-    <div class="reach-card"><div class="v">{{ (reach.gateways | length - with_dist) }}<small> of {{ reach.gateways | length }}</small></div><div class="l">listeners with known distance</div></div>
+    <div class="col-6 col-md-3">
+        <div class="stat-tile h-100">
+            <span class="stat-icon" aria-hidden="true"><i class="bi bi-geo-alt"></i></span>
+            <div class="stat-label">Listeners with known distance</div>
+            <div class="stat-value">{{ (reach.gateways | length - with_dist) }}<span class="stat-hint d-inline ms-1">of {{ reach.gateways | length }}</span></div>
+        </div>
+    </div>
 </div>
     <div class="reach-section">
         <h6>Who hears this node <span class="badge bg-secondary">{{ reach.gateways | length }}</span></h6>
@@ -174,6 +216,7 @@
     <div id="reachHourly" style="height: 260px;"></div>
 </div>
 {% endif %}
+</div>
 {% endblock %}
 
 {% block extra_js %}
