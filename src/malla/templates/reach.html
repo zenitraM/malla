@@ -516,7 +516,9 @@ new Chart(chartIn('reachHourly'), {
             fillOpacity: 0.45
         }).addTo(map)
           .bindTooltip(`<span class="num">${g.avg_hops != null ? Math.round(g.avg_hops) : '?'}</span>`, {
-              permanent: true, direction: 'center', className: 'reach-marker-tip'
+              // Permanent numbers only for the gateways that matter; the rest
+              // pile up into one white blob on tight clusters.
+              permanent: g.pct >= 5, direction: 'center', className: 'reach-marker-tip'
           })
           .bindPopup(`<b>${g.name || g.gateway_id}</b><br>` +
               `<span style="opacity:.65"><a href="/node/${g.gateway_id.slice(1)}">${g.gateway_id}</a> · ${g.short_name || ''}</span><br>` +
@@ -550,7 +552,7 @@ new Chart(chartIn('reachHourly'), {
             fillColor: 'var(--bs-primary, #0d6efd)', fillOpacity: 0.9
         }).addTo(map).bindPopup(`<b>{{ node.node_name | e }}</b><br>this node`);
     }
-    const legend = L.control({position: 'bottomright'});
+    const legend = L.control({position: 'bottomleft'});
     legend.onAdd = () => {
         const d = L.DomUtil.create('div', 'reach-map-legend');
         // Gradiente CSS con la misma interpolación que hopColor.
@@ -581,7 +583,7 @@ new Chart(chartIn('reachHourly'), {
     const expand = L.control({position: 'topright'});
     expand.onAdd = () => {
         const b = L.DomUtil.create('button', 'btn btn-sm btn-outline-secondary bg-body');
-        b.innerHTML = '⛶';
+        b.innerHTML = '<i class="bi bi-arrows-fullscreen" aria-hidden="true"></i>';
         b.title = 'Toggle full-screen height';
         b.style.cursor = 'pointer';
         L.DomEvent.on(b, 'click', (e) => {
