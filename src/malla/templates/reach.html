@@ -232,55 +232,100 @@ const dayOffset = reach.timeline[reach.timeline.length - 1].day;
 const dayDate = d => new Date(Date.now() - (dayOffset - d) * 86400000)
     .toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
 const labels = reach.timeline.map(t => dayDate(t.day));
-const css = getComputedStyle(document.body);
-const colors = {
-    bar: css.getPropertyValue('--bs-primary').trim() || '#0d6efd',
-    ok: '#198754', wide: '#fd7e14', info: '#0dcaf0',
-    text: css.getPropertyValue('--malla-text').trim() || css.color || '#212529',
-    grid: css.getPropertyValue('--malla-border').trim() || 'rgba(128,128,128,.25)',
-};
-const base = {
-    paper_bgcolor: 'rgba(0,0,0,0)', plot_bgcolor: 'rgba(0,0,0,0)',
-    font: { color: colors.text, size: 10 },
-    legend: { font: { color: colors.text, size: 10 } },
+const tc = window.ChartTheme.colors();
+const palette = {
+    bar: getComputedStyle(document.body).getPropertyValue('--bs-primary').trim() || '#0d6efd',
+    ok: '#198754', wide: '#fd7e14', info: '#0d6caf', muted: '#adb5bd',
 };
 
-const hoverBase = {
-    hovermode: 'x unified',
-    hoverlabel: { font: { size: 11 } },
-};
-Plotly.newPlot('reachTimeline', [
-    { x: labels, y: reach.timeline.map(t => t.median_reach), name: 'median gateways per packet',
-      type: 'bar', marker: { color: colors.bar }, opacity: 0.35,
-      hovertemplate: '%{fullData.name}: %{y:.1f} gateways<extra>%{x}</extra>' },
-    { x: labels, y: reach.timeline.map(t => t.robust_pct), name: `% of packets heard by ≥ ${reach.robust_threshold} gateways (this node's Q1)`,
-      type: 'scatter', mode: 'lines+markers', line: { color: colors.ok }, yaxis: 'y2',
-      hovertemplate: '%{fullData.name}: %{y:.0f}%<extra>%{x}</extra>' },
-    { x: labels, y: reach.timeline.map(t => t.wide_pct), name: `% of packets heard by ≥ ${reach.wide_threshold} gateways (Q3)`,
-      type: 'scatter', mode: 'lines+markers', line: { color: colors.wide }, yaxis: 'y2',
-      hovertemplate: '%{fullData.name}: %{y:.0f}%<extra>%{x}</extra>' },
-], { ...base, ...hoverBase, margin: { l: 40, r: 44, t: 26, b: 26 },
-     showlegend: true, legend: { orientation: 'h', y: 1.22 },
-     yaxis: { title: 'gateways', rangemode: 'tozero', gridcolor: colors.grid },
-     yaxis2: { title: '% of packets', overlaying: 'y', side: 'right', range: [0, 105] } });
+// Shared Chart.js defaults mirroring the telemetry-history charts: bottom
+// legend, themed ticks/grid, optional right-hand secondary axis. Legend
+// hover isolates a series group (primary series hide secondary ones).
+const reachChartDefaults = (yLeftTitle, yRightTitle) => ({
+    responsive: true,
+    maintainAspectRatio: false,
+    interaction: { mode: 'index', intersect: false },
+    plugins: {
+        legend: {
+            display: true,
+            position: 'bottom',
+            labels: { color: tc.text, boxWidth: 12, boxHeight: 12, padding: 14 },
+            onHover: (e, item, legend) => {
+                legend.chart.data.datasets.forEach((ds, i) =>
+                    legend.chart.setDatasetVisibility(i, i === item.datasetIndex || ds._secondary));
+                legend.chart.update();
+            },
+            onLeave: (e, item, legend) => {
+                legend.chart.data.datasets.forEach((ds, i) => legend.chart.setDatasetVisibility(i, true));
+                legend.chart.update();
+            },
+        },
+    },
+    scales: {
+        x: { ticks: { color: tc.tick }, grid: { color: tc.grid } },
+        y: { title: { display: !!yLeftTitle, text: yLeftTitle, color: tc.text },
+             ticks: { color: tc.tick }, grid: { color: tc.grid }, beginAtZero: true },
+        ...(yRightTitle ? {
+            y2: { position: 'right', title: { display: true, text: yRightTitle, color: tc.text },
+                  ticks: { color: tc.tick }, grid: { drawOnChartArea: false }, beginAtZero: true },
+        } : {}),
+    },
+});
 
+// Reach over time: bars = median audience, lines = % of packets at Q1/Q3 depth.
+// Chart.js needs a <canvas>; the sections hold sized <div> placeholders.
+const chartIn = id => {
+    const host = document.getElementById(id);
+    const c = document.createElement('canvas');
+    host.appendChild(c);
+    return c;
+};
+
+new Chart(chartIn('reachTimeline'), {
+    type: 'bar',
+    data: {
+        labels,
+        datasets: [
+            { label: 'median gateways per packet', data: reach.timeline.map(t => t.median_reach),
+              backgroundColor: window.ChartTheme.fade(palette.bar, 0.45), borderColor: palette.bar,
+              borderWidth: 1, order: 2 },
+            { label: `% of packets heard by ≥ ${reach.robust_threshold} gateways (this node's Q1)`,
+              data: reach.timeline.map(t => t.robust_pct), type: 'line', yAxisID: 'y2',
+              borderColor: palette.ok, backgroundColor: palette.ok, pointRadius: 3, tension: 0.3,
+              _secondary: true, order: 1 },
+            { label: `% of packets heard by ≥ ${reach.wide_threshold} gateways (Q3)`,
+              data: reach.timeline.map(t => t.wide_pct), type: 'line', yAxisID: 'y2',
+              borderColor: palette.wide, backgroundColor: palette.wide, pointRadius: 3, tension: 0.3,
+              _secondary: true, order: 0 },
+        ],
+    },
+    options: reachChartDefaults('gateways', '% of packets'),
+});
+
+// Audience distribution: packets heard by exactly N gateways.
 const histX = reach.reach_histogram.map(h => h.gateways);
-Plotly.newPlot('reachHistogram', [
-    { x: histX, y: reach.reach_histogram.map(h => h.packets), name: 'packets',
-      type: 'bar',
-      marker: { color: histX.map(n => n >= reach.wide_threshold ? colors.wide : n >= reach.robust_threshold ? colors.ok : '#adb5bd') },
-      hovertemplate: '%{y} packets were heard by exactly %{x} gateways<extra></extra>' },
-], { ...base, margin: { l: 40, r: 10, t: 8, b: 32 },
-     xaxis: { title: 'gateways heard', dtick: 5, gridcolor: colors.grid },
-     yaxis: { title: 'packets', gridcolor: colors.grid }, bargap: 0.05 });
+new Chart(chartIn('reachHistogram'), {
+    type: 'bar',
+    data: {
+        labels: histX,
+        datasets: [{ label: 'packets', data: reach.reach_histogram.map(h => h.packets),
+            backgroundColor: histX.map(n => n >= reach.wide_threshold ? palette.wide
+                : n >= reach.robust_threshold ? palette.ok : palette.muted) }],
+    },
+    options: reachChartDefaults('packets'),
+});
 
-Plotly.newPlot('reachCoverage', [
-    { x: reach.gateway_coverage.map(c => c.gateways), y: reach.gateway_coverage.map(c => c.pct),
-      name: 'share of receptions', type: 'scatter', mode: 'lines+markers', fill: 'tozeroy', line: { color: colors.bar },
-      hovertemplate: 'top %{x} gateways explain %{y:.1f}% of all receptions<extra></extra>' },
-], { ...base, margin: { l: 40, r: 10, t: 8, b: 32 },
-     xaxis: { title: 'top-N gateways', dtick: 1, gridcolor: colors.grid },
-     yaxis: { title: '% of receptions', range: [0, 105], gridcolor: colors.grid } });
+// Audience concentration: share of receptions explained by the top-N gateways.
+new Chart(chartIn('reachCoverage'), {
+    type: 'line',
+    data: {
+        labels: reach.gateway_coverage.map(c => c.gateways),
+        datasets: [{ label: 'share of receptions', data: reach.gateway_coverage.map(c => c.pct),
+            borderColor: palette.bar, backgroundColor: window.ChartTheme.fade(palette.bar, 0.15),
+            fill: true, pointRadius: 3, tension: 0.3 }],
+    },
+    options: reachChartDefaults('% of receptions'),
+});
 
 // Hop depth: bars = share of receptions at each hop count (coloured by the
 // same linear scale as the map), line = average SNR at that depth.
@@ -291,43 +336,71 @@ const hopScaleColor = h => {
     if (t <= 0.5) return `rgb(${lp(25, 253, t * 2)},${lp(135, 126, t * 2)},${lp(84, 20, t * 2)})`;
     return `rgb(${lp(253, 220, (t - 0.5) * 2)},${lp(126, 53, (t - 0.5) * 2)},${lp(20, 69, (t - 0.5) * 2)})`;
 };
-Plotly.newPlot('reachHops', [
-    { x: reach.hops.map(h => h.hops), y: reach.hops.map(h => h.pct), name: 'share of receptions',
-      type: 'bar', marker: { color: reach.hops.map(h => hopScaleColor(h.hops)) },
-      hovertemplate: '%{y:.1f}% of receptions travelled %{x} hops<extra></extra>' },
-    { x: reach.hops.map(h => h.hops), y: reach.hops.map(h => h.avg_snr), name: 'avg SNR at that depth',
-      type: 'scatter', mode: 'lines+markers', line: { color: colors.info }, yaxis: 'y2',
-      hovertemplate: 'avg SNR after %{x} hops: %{y:.1f} dB<extra></extra>' },
-], { ...base, margin: { l: 40, r: 44, t: 8, b: 32 },
-     xaxis: { title: 'hops', dtick: 1, gridcolor: colors.grid },
-     yaxis: { title: '% of receptions', gridcolor: colors.grid },
-     yaxis2: { title: 'avg SNR (dB)', overlaying: 'y', side: 'right' },
-     showlegend: true, legend: { orientation: 'h', y: 1.18 } });
+new Chart(chartIn('reachHops'), {
+    type: 'bar',
+    data: {
+        labels: reach.hops.map(h => h.hops),
+        datasets: [
+            { label: 'share of receptions', data: reach.hops.map(h => h.pct),
+              backgroundColor: reach.hops.map(h => hopScaleColor(h.hops)) },
+            { label: 'avg SNR at that depth', data: reach.hops.map(h => h.avg_snr), type: 'line',
+              yAxisID: 'y2', borderColor: palette.info, backgroundColor: palette.info,
+              pointRadius: 3, tension: 0.3, _secondary: true },
+        ],
+    },
+    options: reachChartDefaults('% of receptions', 'avg SNR (dB)'),
+});
 
+// Hour-of-day pattern: every day's per-hour audience as faint points, then
+// the overall median and average lines on top.
 const hours = Array.from({ length: 24 }, (_, h) => h);
 const hourlyMap = Object.fromEntries(reach.hourly.map(h => [h.hour, h]));
-// Every day's per-hour audience as faint points, then the overall median:
-// variance across days stays visible instead of hiding behind an average.
 const dayIdx = [...new Set(reach.hourly_points.map(p => p.day))].sort((a, b) => a - b);
-const scatterTraces = dayIdx.map((d, i) => ({
-    x: reach.hourly_points.filter(p => p.day === d).map(p => p.hour),
-    y: reach.hourly_points.filter(p => p.day === d).map(p => p.reach),
-    name: dayDate(d), type: 'scatter', mode: 'markers',
-    marker: { color: colors.bar, size: 4, opacity: 0.15 },
-    showlegend: false, hoverinfo: 'skip',
-}));
-Plotly.newPlot('reachHourly', [
-    ...scatterTraces,
-    { x: hours, y: hours.map(h => hourlyMap[h]?.median_reach ?? null), name: 'median gateways per packet',
-      type: 'scatter', mode: 'lines+markers', line: { color: colors.ok, width: 3 },
-      hovertemplate: '%{fullData.name} at %{x}:00 UTC: %{y:.1f}<extra></extra>' },
-    { x: hours, y: hours.map(h => hourlyMap[h]?.avg_reach ?? null), name: 'average gateways per packet',
-      type: 'scatter', mode: 'lines', line: { color: colors.wide, dash: 'dot' },
-      hovertemplate: '%{fullData.name} at %{x}:00 UTC: %{y:.1f}<extra></extra>' },
-], { ...base, ...hoverBase, margin: { l: 40, r: 10, t: 8, b: 32 },
-     xaxis: { title: 'hour (UTC)', dtick: 2, gridcolor: colors.grid },
-     yaxis: { title: 'gateways', rangemode: 'tozero', gridcolor: colors.grid },
-     showlegend: true, legend: { orientation: 'h', y: 1.2 } });
+new Chart(chartIn('reachHourly'), {
+    type: 'scatter',
+    data: {
+        datasets: [
+            ...dayIdx.map(d => ({
+                label: `day ${d}`, data: reach.hourly_points.filter(p => p.day === d)
+                    .map(p => ({ x: p.hour, y: p.reach })),
+                backgroundColor: window.ChartTheme.fade(palette.bar, 0.15), pointRadius: 3,
+                _hidden: true,
+            })),
+            { label: 'median gateways per packet', type: 'line',
+              data: hours.map(h => hourlyMap[h]?.median_reach ?? null),
+              borderColor: palette.ok, backgroundColor: palette.ok, pointRadius: 3, tension: 0.3 },
+            { label: 'average gateways per packet', type: 'line',
+              data: hours.map(h => hourlyMap[h]?.avg_reach ?? null),
+              borderColor: palette.wide, backgroundColor: palette.wide, borderDash: [6, 4],
+              pointRadius: 0, tension: 0.3 },
+        ],
+    },
+    options: {
+        ...reachChartDefaults('gateways'),
+        plugins: {
+            ...reachChartDefaults().plugins,
+            legend: {
+                ...reachChartDefaults().plugins.legend,
+                labels: {
+                    ...reachChartDefaults().plugins.legend.labels,
+                    filter: (item, data) => !data.datasets[item.datasetIndex]._hidden,
+                },
+            },
+            tooltip: {
+                filter: item => !item.dataset._hidden,
+                callbacks: {
+                    title: items => items.length ? `${items[0].parsed.x}:00 UTC` : '',
+                },
+            },
+        },
+        scales: {
+            x: { type: 'linear', title: { display: true, text: 'hour (UTC)', color: tc.text },
+                 ticks: { color: tc.tick, stepSize: 2 }, grid: { color: tc.grid }, min: 0, max: 23 },
+            y: { title: { display: true, text: 'gateways', color: tc.text },
+                 ticks: { color: tc.tick }, grid: { color: tc.grid }, beginAtZero: true },
+        },
+    },
+});
 
 // Gateway table sorting: click a column header to sort by that metric,
 // second click toggles direction.
