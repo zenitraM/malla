@@ -5,14 +5,12 @@
 
 {% block extra_css %}
 <style>
-    .reach-section { background: var(--bs-body-bg); border: 1px solid var(--bs-border-color); border-radius: 10px; padding: 12px 16px; margin-bottom: 16px; }
-    .reach-section h6 { margin-bottom: 4px; }
-    .reach-section .hint { font-size: 12px; color: var(--bs-secondary-color); margin-bottom: 10px; }
     .reach-grid { display: grid; grid-template-columns: 3fr 2fr; gap: 16px; }
     @media (max-width: 900px) {
         .reach-grid { grid-template-columns: 1fr; }
-        .reach-section { padding: 10px 12px; }
     }
+    #reachMapCard .card-body { padding: 0; }
+    #reachMap { border-radius: 0 0 var(--bs-border-radius) var(--bs-border-radius); }
     .gw-scroll { max-height: 420px; overflow-y: auto; border: 1px solid var(--bs-border-color); border-radius: 6px; }
     .gw-scroll thead th { position: sticky; top: 0; background: var(--bs-body-bg); z-index: 1; }
     .gw-scroll th[data-sort] { cursor: pointer; user-select: none; }
@@ -128,9 +126,11 @@
         </div>
     </div>
 </div>
-    <div class="reach-section">
-        <h6>Who hears this node <span class="badge bg-secondary">{{ reach.gateways | length }}</span></h6>
-        <div class="hint">Every gateway that heard this node, by share of packets heard, with average hop depth and signal quality. Hover a name for node details; click the packet count to open those packets filtered by this sender and gateway.</div>
+    <div class="card mb-4">
+        
+    <div class="card-header"><h2 class="h5 mb-0"><i class="bi bi-people"></i> Who hears this node <span class="badge bg-secondary">{{ reach.gateways | length }}</span></h2></div>
+    <div class="card-body">
+    <p class="text-secondary small">Every gateway that heard this node, by share of packets heard, with average hop depth and signal quality. Hover a name for node details; click the packet count to open those packets filtered by this sender and gateway.</p>
         <div class="gw-scroll">
         <table class="table table-sm gw-table" id="gwTable">
             <thead><tr>
@@ -175,45 +175,63 @@
 
 {% set has_map = reach.node_position or reach.gateways | selectattr('lat') | list | length > 0 %}
 {% if has_map %}
-<div class="reach-section" style="position: relative;">
-    <h6>Reach map</h6>
-    <div class="hint">Bubble size: share of this node's packets the gateway hears. Colour: hop depth (green = direct, red = deep). Faint lines: gateway to its likely relay, coloured by the same scale.</div>
+<div class="card mb-4" id="reachMapCard" style="position: relative;">
+    
+    <div class="card-header"><h2 class="h5 mb-0"><i class="bi bi-map"></i> Reach map</h2></div>
+    <div class="card-body">
+    <p class="text-secondary small">Bubble size: share of this node's packets the gateway hears. Colour: hop depth (green = direct, red = deep). Faint lines: gateway to its likely relay, coloured by the same scale.</p>
     <div id="reachMap"></div>
+    </div>
 
 </div>
 {% endif %}
 
-<div class="reach-section">
-    <h6>Reach over time</h6>
-    <div class="hint">Bars: median gateways per packet that day. Lines: % of packets heard by at least this node's Q1 ({{ reach.robust_threshold }} gw) and Q3 ({{ reach.wide_threshold }} gw) audience.</div>
+<div class="card mb-4">
+    
+    <div class="card-header"><h2 class="h5 mb-0"><i class="bi bi-graph-up"></i> Reach over time</h2></div>
+    <div class="card-body">
+    <p class="text-secondary small">Bars: median gateways per packet that day. Lines: % of packets heard by at least this node's Q1 ({{ reach.robust_threshold }} gw) and Q3 ({{ reach.wide_threshold }} gw) audience.</p>
     <div id="reachTimeline" style="height: 300px;"></div>
+    </div>
 </div>
 
 <div class="reach-grid">
-    <div class="reach-section">
-        <h6>Audience distribution</h6>
-        <div class="hint">How many packets were heard by exactly N gateways. The shape tells whether reach is consistent (tight peak) or erratic (long flat tail).</div>
+    <div class="card mb-4">
+        
+    <div class="card-header"><h2 class="h5 mb-0"><i class="bi bi-bar-chart"></i> Audience distribution</h2></div>
+    <div class="card-body">
+    <p class="text-secondary small">How many packets were heard by exactly N gateways. The shape tells whether reach is consistent (tight peak) or erratic (long flat tail).</p>
         <div id="reachHistogram" style="height: 240px;"></div>
+        </div>
     </div>
 
-    <div class="reach-section">
-        <h6>Audience concentration</h6>
-        <div class="hint">Share of all gateway receptions explained by the top-N gateways. A steep curve means your reach depends on few listeners; a flat curve means broad redundancy.</div>
+    <div class="card mb-4">
+        
+    <div class="card-header"><h2 class="h5 mb-0"><i class="bi bi-pie-chart"></i> Audience concentration</h2></div>
+    <div class="card-body">
+    <p class="text-secondary small">Share of all gateway receptions explained by the top-N gateways. A steep curve means your reach depends on few listeners; a flat curve means broad redundancy.</p>
         <div id="reachCoverage" style="height: 240px;"></div>
+        </div>
     </div>
 </div>
 
 
-<div class="reach-section">
-    <h6>How deep it travels</h6>
-    <div class="hint">Share of reception observations at each hop count, with average SNR per depth — the cost of every extra hop is visible in the signal.</div>
+<div class="card mb-4">
+    
+    <div class="card-header"><h2 class="h5 mb-0"><i class="bi bi-layers"></i> How deep it travels</h2></div>
+    <div class="card-body">
+    <p class="text-secondary small">Share of reception observations at each hop count, with average SNR per depth — the cost of every extra hop is visible in the signal.</p>
     <div id="reachHops" style="height: 240px;"></div>
+    </div>
 </div>
 
-<div class="reach-section">
-    <h6>Hour-of-day pattern</h6>
-    <div class="hint">Average audience per packet by hour (UTC), with every day's points behind it. Dips reveal schedule-dependent problems: a router that disappears at night, congested evenings, or duty-cycle limits.</div>
+<div class="card mb-4">
+    
+    <div class="card-header"><h2 class="h5 mb-0"><i class="bi bi-clock-history"></i> Hour-of-day pattern</h2></div>
+    <div class="card-body">
+    <p class="text-secondary small">Average audience per packet by hour (UTC), with every day's points behind it. Dips reveal schedule-dependent problems: a router that disappears at night, congested evenings, or duty-cycle limits.</p>
     <div id="reachHourly" style="height: 260px;"></div>
+    </div>
 </div>
 {% endif %}
 </div>
