@@ -13,9 +13,10 @@
     .reach-section { background: var(--bs-body-bg); border: 1px solid var(--bs-border-color); border-radius: 10px; padding: 12px 16px; margin-bottom: 16px; }
     .reach-section h6 { margin-bottom: 4px; }
     .reach-section .hint { font-size: 12px; color: var(--bs-secondary-color); margin-bottom: 10px; }
-    .reach-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+    .reach-grid { display: grid; grid-template-columns: 3fr 2fr; gap: 16px; }
+    .reach-grid-gw { display: grid; grid-template-columns: 5fr 2fr; gap: 16px; }
     @media (max-width: 900px) {
-        .reach-grid { grid-template-columns: 1fr; }
+        .reach-grid, .reach-grid-gw { grid-template-columns: 1fr; }
         .reach-cards { grid-template-columns: repeat(2, 1fr); gap: 8px; }
         .reach-card { padding: 10px 12px; }
         .reach-card .v { font-size: 20px; }
@@ -108,7 +109,7 @@
 </div>
 {% endif %}
 
-<div class="reach-grid">
+<div class="reach-grid-gw">
     <div class="reach-section">
         <h6>Who hears this node <span class="badge bg-secondary">{{ reach.gateways | length }}</span></h6>
         <div class="hint">Every gateway that heard this node, by share of packets heard, with average hop depth and signal quality. Hover a name for node details; click the packet count to open those packets filtered by this sender and gateway.</div>

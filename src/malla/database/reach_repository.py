@@ -61,6 +61,9 @@ MAX_GATEWAY_ROWS = 60
 # per pair. Keeps the busy-gateway scans bounded.
 MAX_RELAY_PAIRS = 180
 MAX_RELAY_CANDIDATES = 3
+# A relay candidate with a known position must sit within this range of the
+# gateway it feeds; anything farther is a last-byte coincidence.
+MAX_RELAY_DISTANCE_KM = 60
 
 
 def _retention_cap_days() -> int:
@@ -222,40 +225,51 @@ def get_node_reach(node_id: int, days: int = DEFAULT_WINDOW_DAYS) -> dict[str, A
         relay_by_gateway: dict[str, list[dict[str, Any]]] = {}
         if relay_pair_rows:
             bytes_by_gateway: dict[str, set[int]] = defaultdict(set)
-            obs_by_pair: dict[tuple[str, int], int] = {}
-            for gid, relay_byte, obs in relay_pair_rows:
+            for gid, relay_byte, _obs in relay_pair_rows:
                 bytes_by_gateway[gid].add(int(relay_byte))
-                obs_by_pair[(gid, int(relay_byte))] = obs
             for gid, wanted_bytes in bytes_by_gateway.items():
                 byte_list = sorted(wanted_bytes)
                 byte_placeholders = ",".join("?" for _ in byte_list)
+                # A plausible last-hop relay is a node this gateway receives
+                # directly (0 hops travelled) whose id last byte matches the
+                # relay byte stamped on this node's packets. mesh_packet_id
+                # cannot tie the re-broadcast to the relay: a relay forwards
+                # the original packet keeping the original sender, so no
+                # packet_history row carries the relay's own id. Two anchors
+                # keep the candidate set honest: the shared last byte here,
+                # and a tight distance band between candidate and gateway
+                # (applied below, once positions are known).
                 direct_rows = cur.execute(
                     f"""
-                    SELECT from_node_id, from_node_id & 0xFF AS byte
+                    SELECT from_node_id, from_node_id & 0xFF AS byte,
+                           COUNT(DISTINCT mesh_packet_id) AS direct_obs
                     FROM packet_history
                     INDEXED BY idx_packet_history_direct_gateway_lastbyte
                     WHERE gateway_id = ?
                       AND (from_node_id & 0xFF) IN ({byte_placeholders})
                       AND hop_start = hop_limit
                       AND from_node_id IS NOT NULL
+                    GROUP BY from_node_id
+                    ORDER BY direct_obs DESC
+                    LIMIT {MAX_RELAY_CANDIDATES * 4}
                     """,
                     [gid, *byte_list],
                 ).fetchall()
-                matched: dict[int, set[int]] = defaultdict(set)
                 for row in direct_rows:
-                    if row["byte"] in wanted_bytes:
-                        matched[row["byte"]].add(row["from_node_id"])
-                for relay_byte, node_ids in matched.items():
+                    if row["byte"] not in wanted_bytes:
+                        continue
                     entry = relay_by_gateway.setdefault(gid, [])
-                    for node_id in sorted(node_ids)[:MAX_RELAY_CANDIDATES]:
-                        entry.append(
-                            {
-                                "node_id": node_id,
-                                "hex_id": f"!{node_id:08x}",
-                                "last_byte": f"{node_id & 0xFF:02x}",
-                                "obs": obs_by_pair[(gid, relay_byte)],
-                            }
-                        )
+                    entry.append(
+                        {
+                            "node_id": row["from_node_id"],
+                            "hex_id": f"!{row['from_node_id']:08x}",
+                            "last_byte": f"{row['byte']:02x}",
+                            "obs": row["direct_obs"],
+                        }
+                    )
+            for cands in relay_by_gateway.values():
+                cands.sort(key=lambda c: -c["obs"])
+                del cands[MAX_RELAY_CANDIDATES:]
 
         # Names and positions for every relay candidate, so the table can link
         # them and the map can draw the gateway -> likely-relay edges.
@@ -283,6 +297,33 @@ def get_node_reach(node_id: int, days: int = DEFAULT_WINDOW_DAYS) -> dict[str, A
                 c["short_name"] = short_name or c["hex_id"][-4:]
                 pos = cand_positions.get(c["node_id"])
                 c["lat"], c["lon"] = pos if pos else (None, None)
+
+        # Distance sanity: a relay only makes sense within radio range of the
+        # gateway it feeds. Drop candidates whose known position puts them
+        # beyond MAX_RELAY_DISTANCE_KM of that gateway; the byte match alone
+        # would otherwise keep nodes that merely share the last byte.
+        if relay_by_gateway:
+            gw_pos_lookup = _resolve_gateway_positions(
+                cur, list(relay_by_gateway.keys())
+            )
+            for gid in list(relay_by_gateway.keys()):
+                gw_pos = gw_pos_lookup.get(gid)
+                if not gw_pos:
+                    continue
+                kept = []
+                for c in relay_by_gateway[gid]:
+                    if c["lat"] is None:
+                        kept.append(c)
+                        continue
+                    if (
+                        calculate_distance(gw_pos[0], gw_pos[1], c["lat"], c["lon"])
+                        <= MAX_RELAY_DISTANCE_KM
+                    ):
+                        kept.append(c)
+                if kept:
+                    relay_by_gateway[gid] = kept
+                else:
+                    del relay_by_gateway[gid]
 
         gateway_ids = [gid for gid, *_ in gateway_rows]
         names = _resolve_gateway_names(cur, gateway_ids)
