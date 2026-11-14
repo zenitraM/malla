@@ -1,0 +1,379 @@
+"""Node reach analytics: how far a node's packets actually get.
+
+Every ``packet_history`` row is one gateway observation of one mesh packet.
+Grouping the observations of a node's packets by ``mesh_packet_id`` and
+counting distinct ``gateway_id`` values yields, per transmitted packet, how
+many gateways heard it — the node's real reach. Aggregated over a window this
+answers the operator questions the packet list cannot:
+
+- how many gateways typically hear me (median, quartiles),
+- what fraction of my packets reach a robust audience,
+- is my reach improving or degrading over time,
+- which gateways hear me consistently, at what hop depth and signal quality.
+
+Reach thresholds are *derived from the node itself*: the report reports the
+share of packets heard by at least the node's lower-quartile audience, its
+median audience, and its upper-quartile audience, so a weak node and a very
+well-heard node both get a meaningful "robust / typical / wide" reading
+instead of a fixed cutoff that only fits the middle of the pack.
+"""
+
+from __future__ import annotations
+
+import logging
+import statistics
+import time
+from collections import defaultdict
+from typing import Any
+
+from .connection import get_db_connection
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_WINDOW_DAYS = 30
+MAX_WINDOW_DAYS = 90
+
+# Fallback audience thresholds used only when the node's own distribution is
+# too small to derive quartiles meaningfully.
+FALLBACK_ROBUST = 3
+FALLBACK_WIDE = 10
+MIN_PACKETS_FOR_QUARTILES = 8
+
+# Packets that represent genuine node transmissions worth counting for
+# reach. Everything not listed here is mesh-protocol chatter (routing,
+# traceroute probes, serial, store-and-forward, admin) that an operator does
+# not think of as "their traffic" — while UNKNOWN_APP is real (usually
+# encrypted channel) traffic and must count.
+REACHABLE_PORTNUMS = (
+    0,   # UNKNOWN_APP — encrypted channel traffic
+    1,   # TEXT_MESSAGE_APP
+    3,   # POSITION_APP
+    4,   # NODEINFO_APP
+    67,  # TELEMETRY_APP
+    71,  # NEIGHBORINFO_APP
+)
+
+MAX_HOP_DEPTH = 7
+MAX_GATEWAY_ROWS = 60
+
+
+def _retention_cap_days() -> int:
+    """Data-retention window in days, when a finite retention is configured.
+
+    Reaching further back than what the capture daemon still keeps would
+    silently truncate the report; capping keeps every choice honest.
+    """
+    try:
+        from ..config import get_config
+
+        hours = get_config().data_retention_hours or 0
+        return max(1, hours // 86400) if hours else 0
+    except Exception:  # noqa: BLE001 - config must never break the report
+        return 0
+
+
+def get_node_reach(node_id: int, days: int = DEFAULT_WINDOW_DAYS) -> dict[str, Any]:
+    """Compute the complete reach report for one node.
+
+    Returns an empty-shaped report when the node transmitted nothing in the
+    window; callers decide how to present that.
+    """
+    days = max(1, min(days, MAX_WINDOW_DAYS))
+    retention_days = _retention_cap_days()
+    if retention_days:
+        days = min(days, retention_days)
+    since = time.time() - days * 86400
+    placeholders = ", ".join(str(p) for p in REACHABLE_PORTNUMS)
+    day_floor = int(since) // 86400 * 86400
+
+    packet_filter = (
+        f"FROM packet_history "
+        f"WHERE from_node_id = :node AND timestamp >= :since "
+        f"AND mesh_packet_id IS NOT NULL AND portnum IN ({placeholders})"
+    )
+
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+
+        # Per-packet gateway counts, bucketed by local day for the timeline.
+        rows = cur.execute(
+            f"""
+            SELECT CAST((p.timestamp - :day_floor) / 86400 AS INTEGER) AS day,
+                   COUNT(DISTINCT p.gateway_id) AS n_rx
+            FROM packet_history p
+            WHERE p.mesh_packet_id IN (
+                SELECT DISTINCT mesh_packet_id {packet_filter}
+            )
+            GROUP BY day, p.mesh_packet_id
+            """,
+            {"node": node_id, "since": since, "day_floor": day_floor},
+        ).fetchall()
+
+        by_day: dict[int, list[int]] = defaultdict(list)
+        packet_reaches: list[int] = []
+        for day, n_rx in rows:
+            by_day[day].append(n_rx)
+            packet_reaches.append(n_rx)
+
+        total_packets = len(packet_reaches)
+        if not total_packets:
+            return _empty_report(days)
+
+        # Dynamic audience thresholds derived from the node's own reach
+        # distribution: quartiles. A node heard by 40 gateways gets its
+        # "robust" line at its own p25, not at a fixed 3.
+        if total_packets >= MIN_PACKETS_FOR_QUARTILES:
+            q1, med, q3 = statistics.quantiles(
+                packet_reaches, n=4, method="inclusive"
+            )[0], statistics.median(packet_reaches), statistics.quantiles(
+                packet_reaches, n=4, method="inclusive"
+            )[2]
+            robust_threshold = max(1, round(q1))
+            typical = round(med)
+            wide_threshold = max(robust_threshold + 1, round(q3))
+        else:
+            robust_threshold, typical, wide_threshold = (
+                FALLBACK_ROBUST,
+                round(statistics.median(packet_reaches)),
+                FALLBACK_WIDE,
+            )
+
+        def _pct_at(threshold: int) -> int:
+            return round(
+                100 * sum(1 for n in packet_reaches if n >= threshold) / total_packets
+            )
+
+        timeline = [
+            {
+                "day": day,
+                "packets": len(by_day[day]),
+                "median_reach": statistics.median(by_day[day]),
+                "robust_pct": round(
+                    100
+                    * sum(1 for n in by_day[day] if n >= robust_threshold)
+                    / len(by_day[day])
+                ),
+                "wide_pct": round(
+                    100
+                    * sum(1 for n in by_day[day] if n >= wide_threshold)
+                    / len(by_day[day])
+                ),
+            }
+            for day in sorted(by_day)
+        ]
+
+        # Reach distribution histogram: how many packets were heard by
+        # exactly 1, 2, 3... gateways, across the full observed range.
+        reach_counts: dict[int, int] = defaultdict(int)
+        for n in packet_reaches:
+            reach_counts[n] += 1
+        # Gateway breakdown: who hears this node, at what hop depth, with
+        # what signal quality and how recently. Resolved to node names.
+        gateway_rows = cur.execute(
+            f"""
+            SELECT p.gateway_id,
+                   COUNT(DISTINCT p.mesh_packet_id) AS heard,
+                   AVG(p.hop_start - p.hop_limit) AS avg_hops,
+                   MAX(p.timestamp) AS last_heard,
+                   AVG(p.snr) AS avg_snr,
+                   AVG(CASE WHEN p.rssi BETWEEN -160 AND 0 THEN p.rssi END) AS avg_rssi
+            FROM packet_history p
+            WHERE p.mesh_packet_id IN (
+                SELECT DISTINCT mesh_packet_id {packet_filter}
+            )
+            GROUP BY p.gateway_id
+            ORDER BY heard DESC
+            LIMIT {MAX_GATEWAY_ROWS}
+            """,
+            {"node": node_id, "since": since},
+        ).fetchall()
+
+        gateway_ids = [gid for gid, *_ in gateway_rows]
+        names = _resolve_gateway_names(cur, gateway_ids)
+
+        gateways = [
+            {
+                "gateway_id": gid,
+                "name": names.get(gid),
+                "heard": heard,
+                "pct": round(100 * heard / total_packets, 1),
+                "avg_hops": round(avg_hops, 2) if avg_hops is not None else None,
+                "avg_snr": round(avg_snr, 1) if avg_snr is not None else None,
+                "avg_rssi": round(avg_rssi) if avg_rssi is not None else None,
+                "last_heard": last_heard,
+                "last_heard_label": _relative_time(last_heard),
+            }
+            for gid, heard, avg_hops, last_heard, avg_snr, avg_rssi in gateway_rows
+        ]
+
+        # Gateway coverage curve: how many of the node's packet-receptions
+        # the top-N gateways explain. Tells an operator whether their reach
+        # is broad (many similar gateways) or concentrated (one big gateway).
+        heard_sorted = sorted((g["heard"] for g in gateways), reverse=True)
+        total_heard = sum(heard_sorted) or 1
+        cumulative = 0
+        coverage = []
+        for i, h in enumerate(heard_sorted[:15], start=1):
+            cumulative += h
+            coverage.append({"gateways": i, "pct": round(100 * cumulative / total_heard)})
+
+        # Hop-depth distribution of the node's reception observations: how
+        # deep into the mesh the packets physically travelled.
+        hop_rows = cur.execute(
+            f"""
+            SELECT (p.hop_start - p.hop_limit) AS hops,
+                   COUNT(DISTINCT p.mesh_packet_id || '/' || p.gateway_id) AS obs,
+                   AVG(p.snr) AS avg_snr
+            FROM packet_history p
+            WHERE p.mesh_packet_id IN (
+                SELECT DISTINCT mesh_packet_id {packet_filter}
+            )
+            AND p.hop_start IS NOT NULL AND p.hop_limit IS NOT NULL
+            AND (p.hop_start - p.hop_limit) BETWEEN 0 AND {MAX_HOP_DEPTH}
+            GROUP BY hops ORDER BY hops
+            """,
+            {"node": node_id, "since": since},
+        ).fetchall()
+
+        total_obs = sum(o for _, o, _ in hop_rows) or 1
+        hops = [
+            {
+                "hops": h,
+                "obs": o,
+                "pct": round(100 * o / total_obs, 1),
+                "avg_snr": round(avg_snr, 1) if avg_snr is not None else None,
+            }
+            for h, o, avg_snr in hop_rows
+        ]
+
+        # Hour-of-day pattern (UTC): when does this node get heard well?
+        # Returns BOTH the per-day scatter (every day's per-hour audience, so
+        # variance across days stays visible) and the overall average.
+        hour_rows = cur.execute(
+            f"""
+            SELECT CAST((p.timestamp - :day_floor) / 86400 AS INTEGER) AS day,
+                   CAST(strftime('%H', p.timestamp, 'unixepoch') AS INTEGER) AS hour,
+                   COUNT(DISTINCT p.gateway_id) AS n_rx
+            FROM packet_history p
+            WHERE p.mesh_packet_id IN (
+                SELECT DISTINCT mesh_packet_id {packet_filter}
+            )
+            GROUP BY day, hour, p.mesh_packet_id
+            """,
+            {"node": node_id, "since": since, "day_floor": day_floor},
+        ).fetchall()
+        by_hour: dict[int, list[float]] = defaultdict(list)
+        hourly_points = [
+            {"day": day, "hour": hour, "reach": n_rx}
+            for day, hour, n_rx in hour_rows
+        ]
+        for day, hour, n_rx in hour_rows:
+            by_hour[hour].append(n_rx)
+        hourly = [
+            {
+                "hour": h,
+                "packets": len(by_hour[h]),
+                "avg_reach": round(statistics.mean(by_hour[h]), 1),
+                "median_reach": statistics.median(by_hour[h]),
+            }
+            for h in sorted(by_hour)
+        ]
+
+        # Best and worst day in the window, for a headline glance.
+        best_day = max(timeline, key=lambda t: t["median_reach"])
+        worst_day = min(timeline, key=lambda t: t["median_reach"])
+
+        return {
+            "window_days": days,
+            "retention_days": retention_days or None,
+            "total_packets": total_packets,
+            "unique_gateways": len(gateway_ids),
+            "median_reach": typical,
+            "q1_reach": robust_threshold,
+            "q3_reach": wide_threshold,
+            "robust_threshold": robust_threshold,
+            "wide_threshold": wide_threshold,
+            "robust_pct": _pct_at(robust_threshold),
+            "typical_pct": _pct_at(typical),
+            "wide_pct": _pct_at(wide_threshold),
+            "timeline": timeline,
+            "reach_histogram": [
+                {"gateways": n, "packets": c} for n, c in sorted(reach_counts.items())
+            ],
+            "gateways": gateways,
+            "gateway_coverage": coverage,
+            "hops": hops,
+            "hourly": hourly,
+            "hourly_points": hourly_points,
+            "best_day": best_day,
+            "worst_day": worst_day,
+        }
+    finally:
+        conn.close()
+
+
+def _relative_time(epoch: float | None) -> str:
+    """Compact relative label for a unix timestamp ('3m ago', '2h ago')."""
+    if not epoch:
+        return "never"
+    delta = time.time() - epoch
+    if delta < 60:
+        return "just now"
+    if delta < 3600:
+        return f"{int(delta // 60)}m ago"
+    if delta < 86400:
+        return f"{int(delta // 3600)}h ago"
+    return f"{int(delta // 86400)}d ago"
+
+
+def _resolve_gateway_names(cur, gateway_ids: list[str]) -> dict[str, str]:
+    """Resolve '!hex' gateway ids to node long/short names via node_info."""
+    ints: list[int] = []
+    for gid in gateway_ids:
+        try:
+            ints.append(int(str(gid).lstrip("!"), 16))
+        except ValueError:
+            continue
+    if not ints:
+        return {}
+    placeholders = ",".join("?" for _ in ints)
+    rows = cur.execute(
+        f"""
+        SELECT printf('!%08x', node_id) AS gid,
+               MAX(long_name) AS long_name,
+               MAX(short_name) AS short_name
+        FROM node_info
+        WHERE node_id IN ({placeholders})
+        GROUP BY node_id
+        """,
+        ints,
+    ).fetchall()
+    return {
+        r["gid"]: (r["long_name"] or r["short_name"] or r["gid"]) for r in rows
+    }
+
+
+def _empty_report(days: int) -> dict[str, Any]:
+    return {
+        "window_days": days,
+        "retention_days": _retention_cap_days() or None,
+        "total_packets": 0,
+        "median_reach": 0,
+        "q1_reach": 0,
+        "q3_reach": 0,
+        "robust_threshold": FALLBACK_ROBUST,
+        "wide_threshold": FALLBACK_WIDE,
+        "robust_pct": 0,
+        "typical_pct": 0,
+        "wide_pct": 0,
+        "timeline": [],
+        "reach_histogram": [],
+        "gateways": [],
+        "gateway_coverage": [],
+        "hops": [],
+        "hourly": [],
+        "hourly_points": [],
+        "best_day": None,
+        "worst_day": None,
+    }

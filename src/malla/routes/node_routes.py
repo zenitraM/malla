@@ -8,6 +8,7 @@ from flask import Blueprint, render_template
 
 # Import from the new modular architecture
 from ..database.repositories import NodeRepository
+from ..database.reach_repository import get_node_reach
 
 logger = logging.getLogger(__name__)
 node_bp = Blueprint("node", __name__)
@@ -51,3 +52,45 @@ def node_detail(node_id):
     except Exception as e:
         logger.error(f"Error in node detail route: {e}")
         return f"Node detail error: {e}", 500
+
+
+def _parse_node_id(node_id: str) -> int | None:
+    """Parse a node id given as decimal, hex, or '!hex'."""
+    if isinstance(node_id, str) and node_id.startswith("!"):
+        try:
+            return int(node_id[1:], 16)
+        except ValueError:
+            return None
+    if isinstance(node_id, str) and not node_id.isdigit():
+        try:
+            return int(node_id, 16)
+        except ValueError:
+            return None
+    try:
+        return int(node_id)
+    except ValueError:
+        return None
+
+
+@node_bp.route("/node/<node_id>/reach")
+def node_reach(node_id):
+    """Reach report: how far a node's packets get, over time and by gateway."""
+    node_id_int = _parse_node_id(node_id)
+    if node_id_int is None:
+        return "Invalid node ID format", 400
+
+    node_details = NodeRepository.get_node_details(node_id_int)
+    if not node_details:
+        return "Node not found", 404
+
+    from flask import request
+
+    try:
+        days = min(max(int(request.args.get("days", 14)), 1), 90)
+    except ValueError:
+        days = 14
+
+    reach = get_node_reach(node_id_int, days=days)
+    return render_template(
+        "reach.html", node=node_details["node"], reach=reach, days=days
+    )

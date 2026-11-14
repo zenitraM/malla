@@ -1,0 +1,257 @@
+{% extends "base.html" %}
+{% from "macros.html" import node_link %}
+
+{% block title %}Reach — {{ node.node_name }}{% endblock %}
+
+{% block extra_css %}
+<style>
+    .reach-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 16px; }
+    .reach-card { background: var(--bs-body-bg); border: 1px solid var(--bs-border-color); border-radius: 10px; padding: 14px 18px; }
+    .reach-card .v { font-size: 26px; font-weight: 650; font-variant-numeric: tabular-nums; color: var(--bs-primary); }
+    .reach-card .v small { font-size: 14px; font-weight: 500; color: var(--bs-secondary-color); }
+    .reach-card .l { font-size: 12px; color: var(--bs-secondary-color); }
+    .reach-section { background: var(--bs-body-bg); border: 1px solid var(--bs-border-color); border-radius: 10px; padding: 12px 16px; margin-bottom: 16px; }
+    .reach-section h6 { margin-bottom: 4px; }
+    .reach-section .hint { font-size: 12px; color: var(--bs-secondary-color); margin-bottom: 10px; }
+    .reach-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+    @media (max-width: 900px) { .reach-grid { grid-template-columns: 1fr; } }
+    .gw-scroll { max-height: 420px; overflow-y: auto; border: 1px solid var(--bs-border-color); border-radius: 6px; }
+    .gw-scroll thead th { position: sticky; top: 0; background: var(--bs-body-bg); z-index: 1; }
+    .gw-scroll th[data-sort] { cursor: pointer; user-select: none; }
+    .gw-scroll th[data-sort]:hover, .gw-scroll th.sort-active { color: var(--bs-primary); }
+    .gw-table td, .gw-table th { font-size: 13px; padding: 3px 10px; }
+    .reach-mono { font-variant-numeric: tabular-nums; }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="d-flex align-items-baseline justify-content-between flex-wrap mb-2">
+    <h4 class="mb-0">Node reach — {{ node.node_name }}</h4>
+        <div class="btn-group btn-group-sm" role="group" aria-label="Window">
+        {% set max_days = reach.retention_days or 30 %}
+        {% for d in (7, 14, 30) %}
+        {% if d <= max_days %}
+        <a class="btn {% if d == days %}btn-primary{% else %}btn-outline-secondary{% endif %}"
+           href="{{ url_for('node.node_reach', node_id=node.node_id, days=d) }}">{{ d }}d</a>
+        {% endif %}
+        {% endfor %}
+        </div>
+        {% if reach.retention_days %}<span class="text-secondary small ms-2">capped by data retention ({{ reach.retention_days }}d)</span>{% endif %}
+</div>
+<p class="text-secondary small">Each transmitted packet is counted by how many different gateways heard it. The thresholds on this page are derived from this node's own reach distribution (quartiles), so they adapt to how well the node is heard.</p>
+
+{% if reach.total_packets == 0 %}
+<div class="alert alert-secondary">No reachable transmissions from this node in the last {{ reach.window_days }} days.</div>
+{% else %}
+
+<div class="reach-cards">
+    <div class="reach-card"><div class="v">{{ reach.total_packets }}</div><div class="l">packets analysed</div></div>
+    <div class="reach-card"><div class="v">{{ reach.unique_gateways }}</div><div class="l">distinct gateways heard it</div></div>
+    <div class="reach-card"><div class="v">{{ reach.median_reach }}<small> gw</small></div><div class="l">median audience / packet</div></div>
+    <div class="reach-card"><div class="v">{{ reach.robust_pct }}%</div><div class="l">packets heard by ≥ {{ reach.robust_threshold }} gw <span class="text-secondary">(this node's Q1)</span></div></div>
+    <div class="reach-card"><div class="v">{{ reach.wide_pct }}%</div><div class="l">packets heard by ≥ {{ reach.wide_threshold }} gw <span class="text-secondary">(Q3)</span></div></div>
+</div>
+
+<div class="reach-cards">
+    <div class="reach-card"><div class="v">{{ reach.best_day.median_reach|int }}<small> gw</small></div><div class="l">best day (median) — d{{ reach.best_day.day - reach.timeline[-1].day }}</div></div>
+    <div class="reach-card"><div class="v">{{ reach.worst_day.median_reach|int }}<small> gw</small></div><div class="l">worst day (median) — d{{ reach.worst_day.day - reach.timeline[-1].day }}</div></div>
+    <div class="reach-card"><div class="v">{{ reach.hops[0].pct if reach.hops else 0 }}%</div><div class="l">receptions direct (0–1 hop)</div></div>
+    <div class="reach-card"><div class="v">{{ reach.gateways[0].name or reach.gateways[0].gateway_id }} <small>{{ reach.gateways[0].pct }}%</small></div><div class="l">top listener</div></div>
+</div>
+
+<div class="reach-section">
+    <h6>Reach over time</h6>
+    <div class="hint">Bars: median gateways per packet that day. Lines: % of packets heard by at least this node's Q1 ({{ reach.robust_threshold }} gw) and Q3 ({{ reach.wide_threshold }} gw) audience.</div>
+    <div id="reachTimeline" style="height: 300px;"></div>
+</div>
+
+<div class="reach-grid">
+    <div class="reach-section">
+        <h6>Audience distribution</h6>
+        <div class="hint">How many packets were heard by exactly N gateways. The shape tells whether reach is consistent (tight peak) or erratic (long flat tail).</div>
+        <div id="reachHistogram" style="height: 240px;"></div>
+    </div>
+
+    <div class="reach-section">
+        <h6>Audience concentration</h6>
+        <div class="hint">Share of all gateway receptions explained by the top-N gateways. A steep curve means your reach depends on few listeners; a flat curve means broad redundancy.</div>
+        <div id="reachCoverage" style="height: 240px;"></div>
+    </div>
+</div>
+
+<div class="reach-grid">
+    <div class="reach-section">
+        <h6>Who hears this node <span class="badge bg-secondary">{{ reach.gateways | length }}</span></h6>
+        <div class="hint">Every gateway that heard this node, by share of packets heard, with average hop depth and signal quality. Hover a name for node details; click the packet count to open those packets filtered by this sender and gateway.</div>
+        <div class="gw-scroll">
+        <table class="table table-sm gw-table" id="gwTable">
+            <thead><tr>
+                <th data-sort="name">Gateway</th>
+                <th data-sort="pct" data-dir="desc">Heard</th>
+                <th></th>
+                <th data-sort="avg_hops">Hops</th>
+                <th data-sort="avg_snr">SNR</th>
+                <th data-sort="last_heard">Last</th>
+            </tr></thead>
+            <tbody>
+                {% for gw in reach.gateways %}
+                <tr data-pct="{{ gw.pct }}" data-avg_hops="{{ gw.avg_hops if gw.avg_hops is not none else 99 }}"
+                    data-avg_snr="{{ gw.avg_snr if gw.avg_snr is not none else -999 }}"
+                    data-last_heard="{{ gw.last_heard or 0 }}" data-name="{{ (gw.name or gw.gateway_id) | lower }}">
+                    <td>{{ node_link(gw.gateway_id, node_name=gw.name) }}</td>
+                    <td class="reach-mono text-nowrap">
+                        <a href="/packets?from_node={{ node.node_id }}&gateway_id={{ gw.gateway_id }}"
+                           class="text-decoration-none" title="Packets from {{ node.node_name }} heard by this gateway">
+                            {{ gw.pct }}% <span class="text-secondary">({{ gw.heard }})</span>
+                        </a>
+                    </td>
+                    <td style="min-width:100px"><span class="hop-bar bg-primary" style="width: {{ [gw.pct / 2, 100] | min }}px"></span></td>
+                    <td class="reach-mono">{{ gw.avg_hops if gw.avg_hops is not none else '—' }}</td>
+                    <td class="reach-mono">{{ (gw.avg_snr ~ ' dB') if gw.avg_snr is not none else '—' }}</td>
+                    <td class="reach-mono text-nowrap small text-secondary">{{ gw.last_heard_label }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+        </div>
+    </div>
+    <div class="reach-section">
+        <h6>How deep it travels</h6>
+        <div class="hint">Share of reception observations at each hop count, with average SNR per depth — the cost of every extra hop is visible in the signal.</div>
+        <table class="table table-sm gw-table">
+            <thead><tr><th>Hops</th><th>Observations</th><th></th><th>Share</th><th>SNR</th></tr></thead>
+            <tbody>
+                {% for h in reach.hops %}
+                <tr>
+                    <td class="reach-mono">{{ h.hops }}</td>
+                    <td class="reach-mono">{{ h.obs }}</td>
+                    <td style="min-width:100px"><span class="hop-bar bg-info" style="width: {{ [h.pct / 2, 100] | min }}px"></span></td>
+                    <td class="reach-mono">{{ h.pct }}%</td>
+                    <td class="reach-mono">{{ (h.avg_snr ~ ' dB') if h.avg_snr is not none else '—' }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+
+<div class="reach-section">
+    <h6>Hour-of-day pattern</h6>
+    <div class="hint">Average audience per packet by hour (UTC), with every day's points behind it. Dips reveal schedule-dependent problems: a router that disappears at night, congested evenings, or duty-cycle limits.</div>
+    <div id="reachHourly" style="height: 260px;"></div>
+</div>
+{% endif %}
+{% endblock %}
+
+{% block extra_js %}
+<script>
+{% if reach.total_packets > 0 %}
+const reach = {{ reach | tojson }};
+const dayOffset = reach.timeline[reach.timeline.length - 1].day;
+const dayDate = d => new Date(Date.now() - (dayOffset - d) * 86400000)
+    .toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+const labels = reach.timeline.map(t => dayDate(t.day));
+const css = getComputedStyle(document.body);
+const colors = {
+    bar: css.getPropertyValue('--bs-primary').trim() || '#0d6efd',
+    ok: '#198754', wide: '#fd7e14', info: '#0dcaf0',
+    text: css.color || '#212529',
+};
+const base = {
+    paper_bgcolor: 'rgba(0,0,0,0)', plot_bgcolor: 'rgba(0,0,0,0)',
+    font: { color: colors.text, size: 10 },
+};
+
+Plotly.newPlot('reachTimeline', [
+    { x: labels, y: reach.timeline.map(t => t.median_reach), name: 'median gateways',
+      type: 'bar', marker: { color: colors.bar }, opacity: 0.35 },
+    { x: labels, y: reach.timeline.map(t => t.robust_pct), name: `% ≥ ${reach.robust_threshold} gw (Q1)`,
+      type: 'scatter', mode: 'lines+markers', line: { color: colors.ok }, yaxis: 'y2' },
+    { x: labels, y: reach.timeline.map(t => t.wide_pct), name: `% ≥ ${reach.wide_threshold} gw (Q3)`,
+      type: 'scatter', mode: 'lines+markers', line: { color: colors.wide }, yaxis: 'y2' },
+], { ...base, margin: { l: 40, r: 44, t: 26, b: 26 },
+     showlegend: true, legend: { orientation: 'h', y: 1.22 },
+     yaxis: { title: 'gateways', rangemode: 'tozero' },
+     yaxis2: { title: '% of packets', overlaying: 'y', side: 'right', range: [0, 105] } });
+
+const histX = reach.reach_histogram.map(h => h.gateways);
+Plotly.newPlot('reachHistogram', [
+    { x: histX, y: reach.reach_histogram.map(h => h.packets), type: 'bar',
+      marker: { color: histX.map(n => n >= reach.wide_threshold ? colors.wide : n >= reach.robust_threshold ? colors.ok : '#adb5bd') } },
+], { ...base, margin: { l: 40, r: 10, t: 8, b: 32 },
+     xaxis: { title: 'gateways heard', dtick: 5 },
+     yaxis: { title: 'packets' }, bargap: 0.05 });
+
+Plotly.newPlot('reachCoverage', [
+    { x: reach.gateway_coverage.map(c => c.gateways), y: reach.gateway_coverage.map(c => c.pct),
+      type: 'scatter', mode: 'lines+markers', fill: 'tozeroy', line: { color: colors.bar } },
+], { ...base, margin: { l: 40, r: 10, t: 8, b: 32 },
+     xaxis: { title: 'top-N gateways', dtick: 1 },
+     yaxis: { title: '% of receptions', range: [0, 105] } });
+
+const hours = Array.from({ length: 24 }, (_, h) => h);
+const hourlyMap = Object.fromEntries(reach.hourly.map(h => [h.hour, h]));
+// Every day's per-hour audience as faint points, then the overall median:
+// variance across days stays visible instead of hiding behind an average.
+const dayIdx = [...new Set(reach.hourly_points.map(p => p.day))].sort((a, b) => a - b);
+const scatterTraces = dayIdx.map((d, i) => ({
+    x: reach.hourly_points.filter(p => p.day === d).map(p => p.hour),
+    y: reach.hourly_points.filter(p => p.day === d).map(p => p.reach),
+    name: dayDate(d), type: 'scatter', mode: 'markers',
+    marker: { color: colors.bar, size: 4, opacity: 0.15 },
+    showlegend: false, hoverinfo: 'skip',
+}));
+Plotly.newPlot('reachHourly', [
+    ...scatterTraces,
+    { x: hours, y: hours.map(h => hourlyMap[h]?.median_reach ?? null), name: 'median audience',
+      type: 'scatter', mode: 'lines+markers', line: { color: colors.ok, width: 3 } },
+    { x: hours, y: hours.map(h => hourlyMap[h]?.avg_reach ?? null), name: 'average audience',
+      type: 'scatter', mode: 'lines', line: { color: colors.wide, dash: 'dot' } },
+], { ...base, margin: { l: 40, r: 10, t: 8, b: 32 },
+     xaxis: { title: 'hour (UTC)', dtick: 2 },
+     yaxis: { title: 'gateways', rangemode: 'tozero' },
+     showlegend: true, legend: { orientation: 'h', y: 1.2 } });
+
+// Gateway table sorting: click a column header to sort by that metric,
+// second click toggles direction.
+(function () {
+    const table = document.getElementById('gwTable');
+    if (!table) return;
+    const tbody = table.querySelector('tbody');
+    const headers = table.querySelectorAll('th[data-sort]');
+    let sortKey = 'pct', sortDir = 'desc';
+
+    function apply() {
+        const rows = [...tbody.querySelectorAll('tr')];
+        rows.sort((a, b) => {
+            const va = a.dataset[sortKey], vb = b.dataset[sortKey];
+            const na = parseFloat(va), nb = parseFloat(vb);
+            const cmp = (Number.isNaN(na) || Number.isNaN(nb))
+                ? String(va).localeCompare(String(vb))
+                : na - nb;
+            return sortDir === 'asc' ? cmp : -cmp;
+        });
+        rows.forEach(r => tbody.appendChild(r));
+        headers.forEach(th => {
+            th.classList.toggle('sort-active', th.dataset.sort === sortKey);
+            th.querySelector('.arrow')?.remove();
+            if (th.dataset.sort === sortKey) {
+                const s = document.createElement('span');
+                s.className = 'arrow';
+                s.textContent = sortDir === 'asc' ? ' ▲' : ' ▼';
+                th.appendChild(s);
+            }
+        });
+    }
+
+    headers.forEach(th => th.addEventListener('click', () => {
+        const key = th.dataset.sort;
+        if (key === sortKey) sortDir = sortDir === 'asc' ? 'desc' : 'asc';
+        else { sortKey = key; sortDir = th.dataset.dir === 'asc' ? 'asc' : 'desc'; }
+        apply();
+    }));
+    apply();
+})();
+{% endif %}
+</script>
+{% endblock %}

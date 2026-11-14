@@ -737,6 +737,9 @@
                         <a href="/traceroute?from_node={{ node.node_id }}" class="btn btn-outline-warning">
                             <i class="bi bi-route"></i> View Traceroutes
                         </a>
+                        <a href="{{ url_for('node.node_reach', node_id=node.node_id) }}" class="btn btn-outline-success">
+                            <i class="bi bi-broadcast"></i> Reach
+                        </a>
                     </div>
                 </div>
             </div>
