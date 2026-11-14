@@ -119,6 +119,7 @@
                 <th></th>
                 <th data-sort="distance_km">Dist</th>
                 <th data-sort="avg_hops">Hops</th>
+                <th title="Likely last-hop relay: nodes this gateway receives directly whose node-id last byte matches the relay byte on these packets">Relay?</th>
                 <th data-sort="avg_snr" class="col-snr">SNR</th>
                 <th data-sort="last_heard" class="col-last">Last</th>
             </tr></thead>
@@ -138,6 +139,11 @@
                     <td style="min-width:80px"><span class="hop-bar bg-primary" style="width: {{ [gw.pct / 2, 100] | min }}px"></span></td>
                     <td class="reach-mono">{{ (gw.distance_km ~ ' km') if gw.distance_km is not none else '—' }}</td>
                     <td class="reach-mono">{{ gw.avg_hops if gw.avg_hops is not none else '—' }}</td>
+                    <td class="small">
+                        {% if gw.relay_candidates %}
+                            {%- for c in gw.relay_candidates %}{% if not loop.first %}, {% endif %}<a href="/node/{{ c.node_id }}" class="text-decoration-none" title="{{ c.node_name }} ({{ c.obs }} packet{{ 's' if c.obs != 1 }} via this relay byte)">{{ c.short_name }}</a>{% endfor -%}
+                        {% else %}—{% endif %}
+                    </td>
                     <td class="reach-mono col-snr">{{ (gw.avg_snr ~ ' dB') if gw.avg_snr is not none else '—' }}</td>
                     <td class="reach-mono text-nowrap small text-secondary col-last">{{ gw.last_heard_label }}</td>
                 </tr>
@@ -178,6 +184,8 @@
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 {% include 'components/openfreemap_js.html' %}
+<script src="{{ url_for('static', filename='js/openfreemap.js') }}?v={{ ASSET_VERSION }}"></script>
+
 <script>
 {% if reach.total_packets > 0 %}
 const reach = {{ reach | tojson }};
@@ -189,11 +197,13 @@ const css = getComputedStyle(document.body);
 const colors = {
     bar: css.getPropertyValue('--bs-primary').trim() || '#0d6efd',
     ok: '#198754', wide: '#fd7e14', info: '#0dcaf0',
-    text: css.color || '#212529',
+    text: css.getPropertyValue('--malla-text').trim() || css.color || '#212529',
+    grid: css.getPropertyValue('--malla-border').trim() || 'rgba(128,128,128,.25)',
 };
 const base = {
     paper_bgcolor: 'rgba(0,0,0,0)', plot_bgcolor: 'rgba(0,0,0,0)',
     font: { color: colors.text, size: 10 },
+    legend: { font: { color: colors.text, size: 10 } },
 };
 
 Plotly.newPlot('reachTimeline', [
@@ -205,7 +215,7 @@ Plotly.newPlot('reachTimeline', [
       type: 'scatter', mode: 'lines+markers', line: { color: colors.wide }, yaxis: 'y2' },
 ], { ...base, margin: { l: 40, r: 44, t: 26, b: 26 },
      showlegend: true, legend: { orientation: 'h', y: 1.22 },
-     yaxis: { title: 'gateways', rangemode: 'tozero' },
+     yaxis: { title: 'gateways', rangemode: 'tozero', gridcolor: colors.grid },
      yaxis2: { title: '% of packets', overlaying: 'y', side: 'right', range: [0, 105] } });
 
 const histX = reach.reach_histogram.map(h => h.gateways);
@@ -213,15 +223,15 @@ Plotly.newPlot('reachHistogram', [
     { x: histX, y: reach.reach_histogram.map(h => h.packets), type: 'bar',
       marker: { color: histX.map(n => n >= reach.wide_threshold ? colors.wide : n >= reach.robust_threshold ? colors.ok : '#adb5bd') } },
 ], { ...base, margin: { l: 40, r: 10, t: 8, b: 32 },
-     xaxis: { title: 'gateways heard', dtick: 5 },
-     yaxis: { title: 'packets' }, bargap: 0.05 });
+     xaxis: { title: 'gateways heard', dtick: 5, gridcolor: colors.grid },
+     yaxis: { title: 'packets', gridcolor: colors.grid }, bargap: 0.05 });
 
 Plotly.newPlot('reachCoverage', [
     { x: reach.gateway_coverage.map(c => c.gateways), y: reach.gateway_coverage.map(c => c.pct),
       type: 'scatter', mode: 'lines+markers', fill: 'tozeroy', line: { color: colors.bar } },
 ], { ...base, margin: { l: 40, r: 10, t: 8, b: 32 },
-     xaxis: { title: 'top-N gateways', dtick: 1 },
-     yaxis: { title: '% of receptions', range: [0, 105] } });
+     xaxis: { title: 'top-N gateways', dtick: 1, gridcolor: colors.grid },
+     yaxis: { title: '% of receptions', range: [0, 105], gridcolor: colors.grid } });
 
 const hours = Array.from({ length: 24 }, (_, h) => h);
 const hourlyMap = Object.fromEntries(reach.hourly.map(h => [h.hour, h]));
@@ -242,8 +252,8 @@ Plotly.newPlot('reachHourly', [
     { x: hours, y: hours.map(h => hourlyMap[h]?.avg_reach ?? null), name: 'average audience',
       type: 'scatter', mode: 'lines', line: { color: colors.wide, dash: 'dot' } },
 ], { ...base, margin: { l: 40, r: 10, t: 8, b: 32 },
-     xaxis: { title: 'hour (UTC)', dtick: 2 },
-     yaxis: { title: 'gateways', rangemode: 'tozero' },
+     xaxis: { title: 'hour (UTC)', dtick: 2, gridcolor: colors.grid },
+     yaxis: { title: 'gateways', rangemode: 'tozero', gridcolor: colors.grid },
      showlegend: true, legend: { orientation: 'h', y: 1.2 } });
 
 // Gateway table sorting: click a column header to sort by that metric,
@@ -294,6 +304,8 @@ Plotly.newPlot('reachHourly', [
     const gws = reach.gateways.filter(g => g.lat != null && g.lon != null);
     if (!gws.length) return;
     const map = L.map('reachMap', {...window.openFreeMapLeafletMapOptions});
+    const overlay = createOpenFreeMapOverlay();
+    if (overlay) overlay.addTo(map);
     const bounds = [[nodePos[0], nodePos[1]]];
     const hopColor = h => h == null ? '#8a8a8a' : (h <= 1 ? '#198754' : h <= 3 ? '#fd7e14' : '#dc3545');
     // Radio proporcional a la raíz del % de paquetes oídos (área ~ share).

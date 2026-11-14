@@ -6,9 +6,10 @@ import logging
 
 from flask import Blueprint, render_template
 
+from ..database.reach_repository import get_node_reach
+
 # Import from the new modular architecture
 from ..database.repositories import NodeRepository
-from ..database.reach_repository import get_node_reach
 
 logger = logging.getLogger(__name__)
 node_bp = Blueprint("node", __name__)

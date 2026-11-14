@@ -28,6 +28,7 @@ from typing import Any
 
 from ..utils.geo_utils import calculate_distance
 from .connection import get_db_connection
+from .repositories import NodeRepository
 
 logger = logging.getLogger(__name__)
 
@@ -190,6 +191,49 @@ def get_node_reach(node_id: int, days: int = DEFAULT_WINDOW_DAYS) -> dict[str, A
             {"node": node_id, "since": since},
         ).fetchall()
 
+        # Relay candidates per gateway: the relay_node byte this node's packets
+        # carried when that gateway heard them, resolved to nodes the gateway
+        # received directly whose id ends in that byte. This exposes the likely
+        # last-hop relays so operators can build relay chains.
+        relay_pair_rows = cur.execute(
+            f"""
+            SELECT p.gateway_id, p.relay_node & 0xFF AS relay_byte,
+                   COUNT(DISTINCT p.mesh_packet_id) AS obs
+            FROM packet_history p
+            WHERE p.mesh_packet_id IN (
+                SELECT DISTINCT mesh_packet_id {packet_filter}
+            )
+              AND p.relay_node IS NOT NULL AND p.relay_node != 0
+            GROUP BY p.gateway_id, relay_byte
+            ORDER BY obs DESC
+            """,
+            {"node": node_id, "since": since},
+        ).fetchall()
+
+        relay_by_gateway: dict[str, list[dict[str, Any]]] = {}
+        if relay_pair_rows:
+            pairs = [
+                (int(str(gid).lstrip("!"), 16), int(relay_byte))
+                for gid, relay_byte, _ in relay_pair_rows
+                if str(gid).startswith("!")
+            ]
+            resolved = NodeRepository.get_relay_node_candidates_for_pairs(
+                pairs, cursor=cur
+            )
+            for gid, relay_byte, obs in relay_pair_rows:
+                try:
+                    gw_int = int(str(gid).lstrip("!"), 16)
+                except ValueError:
+                    continue
+                candidates = resolved.get(gw_int, {}).get(int(relay_byte), [])
+                if not candidates:
+                    continue
+                entry = relay_by_gateway.setdefault(gid, [])
+                for cand in candidates[:3]:
+                    cand = dict(cand)
+                    cand["obs"] = obs
+                    entry.append(cand)
+
         gateway_ids = [gid for gid, *_ in gateway_rows]
         names = _resolve_gateway_names(cur, gateway_ids)
 
@@ -219,6 +263,7 @@ def get_node_reach(node_id: int, days: int = DEFAULT_WINDOW_DAYS) -> dict[str, A
                     "lat": gw_pos[0] if gw_pos else None,
                     "lon": gw_pos[1] if gw_pos else None,
                     "distance_km": distance_km,
+                    "relay_candidates": relay_by_gateway.get(gid, []),
                 }
             )
 
