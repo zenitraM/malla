@@ -26,6 +26,7 @@ import time
 from collections import defaultdict
 from typing import Any
 
+from ..utils.geo_utils import calculate_distance
 from .connection import get_db_connection
 
 logger = logging.getLogger(__name__)
@@ -45,10 +46,10 @@ MIN_PACKETS_FOR_QUARTILES = 8
 # not think of as "their traffic" — while UNKNOWN_APP is real (usually
 # encrypted channel) traffic and must count.
 REACHABLE_PORTNUMS = (
-    0,   # UNKNOWN_APP — encrypted channel traffic
-    1,   # TEXT_MESSAGE_APP
-    3,   # POSITION_APP
-    4,   # NODEINFO_APP
+    0,  # UNKNOWN_APP — encrypted channel traffic
+    1,  # TEXT_MESSAGE_APP
+    3,  # POSITION_APP
+    4,  # NODEINFO_APP
     67,  # TELEMETRY_APP
     71,  # NEIGHBORINFO_APP
 )
@@ -124,11 +125,11 @@ def get_node_reach(node_id: int, days: int = DEFAULT_WINDOW_DAYS) -> dict[str, A
         # distribution: quartiles. A node heard by 40 gateways gets its
         # "robust" line at its own p25, not at a fixed 3.
         if total_packets >= MIN_PACKETS_FOR_QUARTILES:
-            q1, med, q3 = statistics.quantiles(
-                packet_reaches, n=4, method="inclusive"
-            )[0], statistics.median(packet_reaches), statistics.quantiles(
-                packet_reaches, n=4, method="inclusive"
-            )[2]
+            q1, med, q3 = (
+                statistics.quantiles(packet_reaches, n=4, method="inclusive")[0],
+                statistics.median(packet_reaches),
+                statistics.quantiles(packet_reaches, n=4, method="inclusive")[2],
+            )
             robust_threshold = max(1, round(q1))
             typical = round(med)
             wide_threshold = max(robust_threshold + 1, round(q3))
@@ -192,20 +193,34 @@ def get_node_reach(node_id: int, days: int = DEFAULT_WINDOW_DAYS) -> dict[str, A
         gateway_ids = [gid for gid, *_ in gateway_rows]
         names = _resolve_gateway_names(cur, gateway_ids)
 
-        gateways = [
-            {
-                "gateway_id": gid,
-                "name": names.get(gid),
-                "heard": heard,
-                "pct": round(100 * heard / total_packets, 1),
-                "avg_hops": round(avg_hops, 2) if avg_hops is not None else None,
-                "avg_snr": round(avg_snr, 1) if avg_snr is not None else None,
-                "avg_rssi": round(avg_rssi) if avg_rssi is not None else None,
-                "last_heard": last_heard,
-                "last_heard_label": _relative_time(last_heard),
-            }
-            for gid, heard, avg_hops, last_heard, avg_snr, avg_rssi in gateway_rows
-        ]
+        node_pos = _resolve_node_position(cur, node_id)
+        gw_positions = _resolve_gateway_positions(cur, gateway_ids)
+
+        gateways = []
+        for gid, heard, avg_hops, last_heard, avg_snr, avg_rssi in gateway_rows:
+            gw_pos = gw_positions.get(gid)
+            distance_km = None
+            if node_pos and gw_pos:
+                distance_km = round(
+                    calculate_distance(node_pos[0], node_pos[1], gw_pos[0], gw_pos[1]),
+                    1,
+                )
+            gateways.append(
+                {
+                    "gateway_id": gid,
+                    "name": names.get(gid),
+                    "heard": heard,
+                    "pct": round(100 * heard / total_packets, 1),
+                    "avg_hops": round(avg_hops, 2) if avg_hops is not None else None,
+                    "avg_snr": round(avg_snr, 1) if avg_snr is not None else None,
+                    "avg_rssi": round(avg_rssi) if avg_rssi is not None else None,
+                    "last_heard": last_heard,
+                    "last_heard_label": _relative_time(last_heard),
+                    "lat": gw_pos[0] if gw_pos else None,
+                    "lon": gw_pos[1] if gw_pos else None,
+                    "distance_km": distance_km,
+                }
+            )
 
         # Gateway coverage curve: how many of the node's packet-receptions
         # the top-N gateways explain. Tells an operator whether their reach
@@ -216,7 +231,9 @@ def get_node_reach(node_id: int, days: int = DEFAULT_WINDOW_DAYS) -> dict[str, A
         coverage = []
         for i, h in enumerate(heard_sorted[:15], start=1):
             cumulative += h
-            coverage.append({"gateways": i, "pct": round(100 * cumulative / total_heard)})
+            coverage.append(
+                {"gateways": i, "pct": round(100 * cumulative / total_heard)}
+            )
 
         # Hop-depth distribution of the node's reception observations: how
         # deep into the mesh the packets physically travelled.
@@ -265,10 +282,9 @@ def get_node_reach(node_id: int, days: int = DEFAULT_WINDOW_DAYS) -> dict[str, A
         ).fetchall()
         by_hour: dict[int, list[float]] = defaultdict(list)
         hourly_points = [
-            {"day": day, "hour": hour, "reach": n_rx}
-            for day, hour, n_rx in hour_rows
+            {"day": day, "hour": hour, "reach": n_rx} for day, hour, n_rx in hour_rows
         ]
-        for day, hour, n_rx in hour_rows:
+        for _day, hour, n_rx in hour_rows:
             by_hour[hour].append(n_rx)
         hourly = [
             {
@@ -302,6 +318,7 @@ def get_node_reach(node_id: int, days: int = DEFAULT_WINDOW_DAYS) -> dict[str, A
                 {"gateways": n, "packets": c} for n, c in sorted(reach_counts.items())
             ],
             "gateways": gateways,
+            "node_position": node_pos,
             "gateway_coverage": coverage,
             "hops": hops,
             "hourly": hourly,
@@ -349,9 +366,44 @@ def _resolve_gateway_names(cur, gateway_ids: list[str]) -> dict[str, str]:
         """,
         ints,
     ).fetchall()
-    return {
-        r["gid"]: (r["long_name"] or r["short_name"] or r["gid"]) for r in rows
-    }
+    return {r["gid"]: (r["long_name"] or r["short_name"] or r["gid"]) for r in rows}
+
+
+def _resolve_node_position(cur, node_id: int) -> tuple[float, float] | None:
+    """Latest known (lat, lon) of the node, from the positions rollup."""
+    row = cur.execute(
+        "SELECT latitude, longitude FROM node_latest_position "
+        "WHERE node_id = ? AND latitude IS NOT NULL AND longitude IS NOT NULL",
+        (node_id,),
+    ).fetchone()
+    if not row or not row["latitude"] or not row["longitude"]:
+        return None
+    return row["latitude"], row["longitude"]
+
+
+def _resolve_gateway_positions(
+    cur, gateway_ids: list[str]
+) -> dict[str, tuple[float, float]]:
+    """Latest known (lat, lon) per '!hex' gateway id."""
+    ints: list[int] = []
+    for gid in gateway_ids:
+        try:
+            ints.append(int(str(gid).lstrip("!"), 16))
+        except ValueError:
+            continue
+    if not ints:
+        return {}
+    placeholders = ",".join("?" for _ in ints)
+    rows = cur.execute(
+        f"""
+        SELECT printf('!%08x', node_id) AS gid, latitude, longitude
+        FROM node_latest_position
+        WHERE node_id IN ({placeholders})
+          AND latitude IS NOT NULL AND longitude IS NOT NULL
+        """,
+        ints,
+    ).fetchall()
+    return {r["gid"]: (r["latitude"], r["longitude"]) for r in rows}
 
 
 def _empty_report(days: int) -> dict[str, Any]:
@@ -370,6 +422,7 @@ def _empty_report(days: int) -> dict[str, Any]:
         "timeline": [],
         "reach_histogram": [],
         "gateways": [],
+        "node_position": None,
         "gateway_coverage": [],
         "hops": [],
         "hourly": [],

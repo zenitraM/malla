@@ -14,13 +14,31 @@
     .reach-section h6 { margin-bottom: 4px; }
     .reach-section .hint { font-size: 12px; color: var(--bs-secondary-color); margin-bottom: 10px; }
     .reach-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
-    @media (max-width: 900px) { .reach-grid { grid-template-columns: 1fr; } }
+    @media (max-width: 900px) {
+        .reach-grid { grid-template-columns: 1fr; }
+        .reach-cards { grid-template-columns: repeat(2, 1fr); gap: 8px; }
+        .reach-card { padding: 10px 12px; }
+        .reach-card .v { font-size: 20px; }
+        .reach-section { padding: 10px 12px; }
+    }
+    @media (max-width: 480px) {
+        .reach-cards { grid-template-columns: 1fr 1fr; }
+        .reach-card .v small { font-size: 11px; }
+    }
     .gw-scroll { max-height: 420px; overflow-y: auto; border: 1px solid var(--bs-border-color); border-radius: 6px; }
     .gw-scroll thead th { position: sticky; top: 0; background: var(--bs-body-bg); z-index: 1; }
     .gw-scroll th[data-sort] { cursor: pointer; user-select: none; }
     .gw-scroll th[data-sort]:hover, .gw-scroll th.sort-active { color: var(--bs-primary); }
-    .gw-table td, .gw-table th { font-size: 13px; padding: 3px 10px; }
+    .gw-table td, .gw-table th { font-size: 13px; padding: 3px 10px; white-space: nowrap; }
+    @media (max-width: 700px) {
+        .gw-table .col-snr, .gw-table .col-last { display: none; }
+        .gw-table td, .gw-table th { padding: 3px 6px; font-size: 12px; }
+    }
     .reach-mono { font-variant-numeric: tabular-nums; }
+    #reachMap { height: 420px; border-radius: 8px; }
+    @media (max-width: 900px) { #reachMap { height: 320px; } }
+    .reach-map-legend { background: var(--bs-body-bg); padding: 6px 10px; border-radius: 6px; font-size: 11px; box-shadow: 0 1px 4px #0003; }
+    .reach-map-legend .sw { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin: 0 4px 0 8px; vertical-align: middle; }
 </style>
 {% endblock %}
 
@@ -55,8 +73,10 @@
 <div class="reach-cards">
     <div class="reach-card"><div class="v">{{ reach.best_day.median_reach|int }}<small> gw</small></div><div class="l">best day (median) — d{{ reach.best_day.day - reach.timeline[-1].day }}</div></div>
     <div class="reach-card"><div class="v">{{ reach.worst_day.median_reach|int }}<small> gw</small></div><div class="l">worst day (median) — d{{ reach.worst_day.day - reach.timeline[-1].day }}</div></div>
-    <div class="reach-card"><div class="v">{{ reach.hops[0].pct if reach.hops else 0 }}%</div><div class="l">receptions direct (0–1 hop)</div></div>
-    <div class="reach-card"><div class="v">{{ reach.gateways[0].name or reach.gateways[0].gateway_id }} <small>{{ reach.gateways[0].pct }}%</small></div><div class="l">top listener</div></div>
+    {% set direct_pcts = reach.hops[0:2] | map(attribute='pct') | list %}
+    <div class="reach-card"><div class="v">{{ direct_pcts | sum }}%</div><div class="l">receptions direct (0–1 hop)</div></div>
+    {% set with_dist = reach.gateways | selectattr('distance_km', 'none') | list | length %}
+    <div class="reach-card"><div class="v">{{ (reach.gateways | length - with_dist) }}<small> of {{ reach.gateways | length }}</small></div><div class="l">listeners with known distance</div></div>
 </div>
 
 <div class="reach-section">
@@ -79,6 +99,14 @@
     </div>
 </div>
 
+{% if reach.node_position %}
+<div class="reach-section">
+    <h6>Reach map</h6>
+    <div class="hint">Bubble size: share of this node's packets the gateway hears. Colour: median hop depth. Dashed ring: the distance band of direct (0–1 hop) listeners.</div>
+    <div id="reachMap"></div>
+</div>
+{% endif %}
+
 <div class="reach-grid">
     <div class="reach-section">
         <h6>Who hears this node <span class="badge bg-secondary">{{ reach.gateways | length }}</span></h6>
@@ -89,14 +117,16 @@
                 <th data-sort="name">Gateway</th>
                 <th data-sort="pct" data-dir="desc">Heard</th>
                 <th></th>
+                <th data-sort="distance_km">Dist</th>
                 <th data-sort="avg_hops">Hops</th>
-                <th data-sort="avg_snr">SNR</th>
-                <th data-sort="last_heard">Last</th>
+                <th data-sort="avg_snr" class="col-snr">SNR</th>
+                <th data-sort="last_heard" class="col-last">Last</th>
             </tr></thead>
             <tbody>
                 {% for gw in reach.gateways %}
                 <tr data-pct="{{ gw.pct }}" data-avg_hops="{{ gw.avg_hops if gw.avg_hops is not none else 99 }}"
                     data-avg_snr="{{ gw.avg_snr if gw.avg_snr is not none else -999 }}"
+                    data-distance_km="{{ gw.distance_km if gw.distance_km is not none else 99999 }}"
                     data-last_heard="{{ gw.last_heard or 0 }}" data-name="{{ (gw.name or gw.gateway_id) | lower }}">
                     <td>{{ node_link(gw.gateway_id, node_name=gw.name) }}</td>
                     <td class="reach-mono text-nowrap">
@@ -105,10 +135,11 @@
                             {{ gw.pct }}% <span class="text-secondary">({{ gw.heard }})</span>
                         </a>
                     </td>
-                    <td style="min-width:100px"><span class="hop-bar bg-primary" style="width: {{ [gw.pct / 2, 100] | min }}px"></span></td>
+                    <td style="min-width:80px"><span class="hop-bar bg-primary" style="width: {{ [gw.pct / 2, 100] | min }}px"></span></td>
+                    <td class="reach-mono">{{ (gw.distance_km ~ ' km') if gw.distance_km is not none else '—' }}</td>
                     <td class="reach-mono">{{ gw.avg_hops if gw.avg_hops is not none else '—' }}</td>
-                    <td class="reach-mono">{{ (gw.avg_snr ~ ' dB') if gw.avg_snr is not none else '—' }}</td>
-                    <td class="reach-mono text-nowrap small text-secondary">{{ gw.last_heard_label }}</td>
+                    <td class="reach-mono col-snr">{{ (gw.avg_snr ~ ' dB') if gw.avg_snr is not none else '—' }}</td>
+                    <td class="reach-mono text-nowrap small text-secondary col-last">{{ gw.last_heard_label }}</td>
                 </tr>
                 {% endfor %}
             </tbody>
@@ -144,6 +175,9 @@
 {% endblock %}
 
 {% block extra_js %}
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+{% include 'components/openfreemap_js.html' %}
 <script>
 {% if reach.total_packets > 0 %}
 const reach = {{ reach | tojson }};
@@ -251,6 +285,49 @@ Plotly.newPlot('reachHourly', [
         apply();
     }));
     apply();
+})();
+{% endif %}
+
+{% if reach.node_position and reach.total_packets > 0 %}
+(function reachMap() {
+    const nodePos = reach.node_position;
+    const gws = reach.gateways.filter(g => g.lat != null && g.lon != null);
+    if (!gws.length) return;
+    const map = L.map('reachMap', {...window.openFreeMapLeafletMapOptions});
+    const bounds = [[nodePos[0], nodePos[1]]];
+    const hopColor = h => h == null ? '#8a8a8a' : (h <= 1 ? '#198754' : h <= 3 ? '#fd7e14' : '#dc3545');
+    // Radio proporcional a la raíz del % de paquetes oídos (área ~ share).
+    const radius = pct => 6 + 2.2 * Math.sqrt(pct);
+    gws.forEach(g => {
+        bounds.push([g.lat, g.lon]);
+        L.circleMarker([g.lat, g.lon], {
+            radius: radius(g.pct), weight: 1,
+            color: hopColor(g.avg_hops), fillColor: hopColor(g.avg_hops),
+            fillOpacity: 0.45
+        }).addTo(map)
+          .bindPopup(`<b>${g.name || g.gateway_id}</b><br>${g.pct}% of packets · ${g.avg_hops ?? '?'} hops · ${g.distance_km ?? '?'} km`);
+        // Enlace visual nodo->gateway para los oyentes significativos.
+        if (g.pct >= 1) {
+            L.polyline([[nodePos[0], nodePos[1]], [g.lat, g.lon]], {
+                weight: Math.max(1, g.pct / 12), opacity: 0.25, color: '#6c757d'
+            }).addTo(map);
+        }
+    });
+    L.circleMarker([nodePos[0], nodePos[1]], {
+        radius: 8, weight: 2, color: 'var(--bs-primary, #0d6efd)',
+        fillColor: 'var(--bs-primary, #0d6efd)', fillOpacity: 0.9
+    }).addTo(map).bindPopup(`<b>{{ node.node_name | e }}</b><br>this node`);
+    const legend = L.control({position: 'bottomright'});
+    legend.onAdd = () => {
+        const d = L.DomUtil.create('div', 'reach-map-legend');
+        d.innerHTML = '<span class="sw" style="background:#198754"></span>0–1 hop' +
+            '<span class="sw" style="background:#fd7e14"></span>2–3 hops' +
+            '<span class="sw" style="background:#dc3545"></span>4+ hops' +
+            '<br>bubble size = share heard';
+        return d;
+    };
+    legend.addTo(map);
+    map.fitBounds(bounds, {padding: [30, 30]});
 })();
 {% endif %}
 </script>
