@@ -4,13 +4,14 @@
 {% block title %}Reach — {{ node.node_name }}{% endblock %}
 
 {% block extra_css %}
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
 <style>
     .reach-grid { display: grid; grid-template-columns: 3fr 2fr; gap: 16px; }
     @media (max-width: 900px) {
         .reach-grid { grid-template-columns: 1fr; }
     }
     #reachMapCard .card-body { padding: 0; }
-    #reachMap { border-radius: 0 0 var(--bs-border-radius) var(--bs-border-radius); }
+    #reachMap { height: 420px; border-radius: 0 0 var(--bs-border-radius) var(--bs-border-radius); }
     .gw-scroll { max-height: 420px; overflow-y: auto; border: 1px solid var(--bs-border-color); border-radius: 6px; }
     .gw-scroll thead th { position: sticky; top: 0; background: var(--bs-body-bg); z-index: 1; }
     .gw-scroll th[data-sort] { cursor: pointer; user-select: none; }
@@ -21,7 +22,6 @@
         .gw-table td, .gw-table th { padding: 3px 6px; font-size: 12px; }
     }
     .reach-mono { font-variant-numeric: tabular-nums; }
-    #reachMap { height: 420px; border-radius: 8px; }
     #reachMap.reach-map-full { height: calc(100vh - 120px); }
     @media (max-width: 900px) { #reachMap { height: 320px; } }
     .reach-marker-tip {
@@ -39,20 +39,30 @@
         font-variant-numeric: tabular-nums;
     }
     .reach-marker-tip::before { display: none; }
+    .reach-map-legend {
+        background: var(--bs-body-bg);
+        border: 1px solid var(--bs-border-color);
+        padding: 6px 10px;
+        border-radius: 6px;
+        font-size: 11px;
+        color: var(--bs-body-color);
+        box-shadow: var(--bs-box-shadow-sm);
+    }
+    .reach-map-legend b { color: var(--bs-body-color); }
 </style>
 {% endblock %}
 
 {% block content %}
 <div class="container mt-4">
-<nav aria-label="breadcrumb">
-    <ol class="breadcrumb small mb-2">
-        <li class="breadcrumb-item"><a href="/">Home</a></li>
-        <li class="breadcrumb-item"><a href="/nodes">Nodes</a></li>
-        <li class="breadcrumb-item"><a href="{{ url_for('node.node_detail', node_id=node.node_id) }}">{{ node.node_name }}</a></li>
-        <li class="breadcrumb-item active" aria-current="page">Reach</li>
-    </ol>
-</nav>
     <div class="node-hero">
+    <nav aria-label="breadcrumb">
+        <ol class="breadcrumb small mb-2">
+            <li class="breadcrumb-item"><a href="/">Home</a></li>
+            <li class="breadcrumb-item"><a href="/nodes">Nodes</a></li>
+            <li class="breadcrumb-item"><a href="{{ url_for('node.node_detail', node_id=node.node_id) }}">{{ node.node_name }}</a></li>
+            <li class="breadcrumb-item active" aria-current="page">Reach</li>
+        </ol>
+    </nav>
     <div class="d-flex flex-wrap align-items-center justify-content-between gap-3">
         <h1 class="hero-title mb-0">
             <span class="stat-icon position-static" aria-hidden="true"><i class="bi bi-broadcast-pin"></i></span>
@@ -62,7 +72,7 @@
         {% set max_days = reach.retention_days or 30 %}
         {% for d in (7, 14, 30) %}
         {% if d <= max_days %}
-        <a class="btn {% if d == days %}btn-primary{% else %}btn-outline-secondary{% endif %}"
+        <a class="btn {% if d == days %}btn-primary{% else %}btn-outline-secondary{% endif %}" data-days="{{ d }}"
            href="{{ url_for('node.node_reach', node_id=node.node_id, days=d) }}">{{ d }}d</a>
         {% endif %}
         {% endfor %}
@@ -251,7 +261,6 @@
 {% endblock %}
 
 {% block extra_js %}
-<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 {% include 'components/openfreemap_js.html' %}
 <script src="{{ url_for('static', filename='js/openfreemap.js') }}?v={{ ASSET_VERSION }}"></script>
@@ -549,7 +558,7 @@ new Chart(chartIn('reachHourly'), {
         d.innerHTML = '<div>avg hops</div>' +
             `<div style="height:8px;width:140px;border-radius:4px;background:linear-gradient(to right, ${stops})"></div>` +
             `<div style="display:flex;justify-content:space-between"><span>0</span><span>${maxHops}</span></div>` +
-            '<div style="margin-top:2px">bubble = share heard · dashed = relay link</div>';
+            '<div style="margin-top:2px">bubble = share · dashed = relay</div>';
         return d;
     };
     legend.addTo(map);
@@ -571,7 +580,7 @@ new Chart(chartIn('reachHourly'), {
     // Toggle full-screen height, button in the map's own top-right corner.
     const expand = L.control({position: 'topright'});
     expand.onAdd = () => {
-        const b = L.DomUtil.create('button', 'btn btn-sm btn-outline-secondary');
+        const b = L.DomUtil.create('button', 'btn btn-sm btn-outline-secondary bg-body');
         b.innerHTML = '⛶';
         b.title = 'Toggle full-screen height';
         b.style.cursor = 'pointer';
@@ -587,6 +596,36 @@ new Chart(chartIn('reachHourly'), {
     };
     expand.addTo(map);
 })();
+// Global time-range drives the window: map preset -> days for this
+// server-rendered page and navigate; local buttons write back to the global
+// control so both stay in sync.
+(function () {
+    var PRESET_DAYS = { '15m': 1, '1h': 1, '6h': 1, '24h': 1, '7d': 7, '30d': 30, 'all': {{ reach.retention_days or 30 }} };
+    var DAYS_PRESET = { 1: '24h', 7: '7d', 30: '30d' };
+    if (!window.MallaRange) return;
+    window.MallaRange.onRangeChange(function (range, meta) {
+        if (meta && meta.via === 'override') return;
+        var days = PRESET_DAYS[range.key];
+        if (!days) return; // custom: keep current window
+        var here = new URLSearchParams(location.search);
+        if (parseInt(here.get('days', '14'), 10) !== days) {
+            here.set('days', days);
+            location.search = here.toString();
+        }
+    });
+    // Reflect the current global preset on the page buttons and route clicks
+    // back into the global control.
+    var current = window.MallaRange.get();
+    var preset = DAYS_PRESET[{{ days }}];
+    document.querySelectorAll('.node-hero [data-days]').forEach(function (b) {
+        b.addEventListener('click', function (e) {
+            if (window.MallaRange && DAYS_PRESET[parseInt(b.dataset.days, 10)]) {
+                window.MallaRange.set(DAYS_PRESET[parseInt(b.dataset.days, 10)], null, { via: 'override' });
+            } // else custom fall-through: plain navigation
+        });
+    });
+})();
 {% endif %}
 </script>
 {% endblock %}
+
