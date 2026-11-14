@@ -225,20 +225,24 @@ def get_node_reach(node_id: int, days: int = DEFAULT_WINDOW_DAYS) -> dict[str, A
         relay_by_gateway: dict[str, list[dict[str, Any]]] = {}
         if relay_pair_rows:
             bytes_by_gateway: dict[str, set[int]] = defaultdict(set)
-            for gid, relay_byte, _obs in relay_pair_rows:
+            node_obs_by_pair: dict[tuple[str, int], int] = {}
+            for gid, relay_byte, obs in relay_pair_rows:
                 bytes_by_gateway[gid].add(int(relay_byte))
+                node_obs_by_pair[(gid, int(relay_byte))] = obs
             for gid, wanted_bytes in bytes_by_gateway.items():
                 byte_list = sorted(wanted_bytes)
                 byte_placeholders = ",".join("?" for _ in byte_list)
-                # A plausible last-hop relay is a node this gateway receives
-                # directly (0 hops travelled) whose id last byte matches the
-                # relay byte stamped on this node's packets. mesh_packet_id
-                # cannot tie the re-broadcast to the relay: a relay forwards
-                # the original packet keeping the original sender, so no
-                # packet_history row carries the relay's own id. Two anchors
-                # keep the candidate set honest: the shared last byte here,
-                # and a tight distance band between candidate and gateway
-                # (applied below, once positions are known).
+                # Scope: relay_pair_rows comes solely from THIS node's packets
+                # (from_node_id = :node), so every candidate pair is a relay
+                # byte this node's transmissions actually carried at that
+                # gateway. Candidates are then the nodes the gateway receives
+                # directly (0 hops travelled) whose id last byte matches.
+                # mesh_packet_id cannot tie the re-broadcast to the relay: a
+                # relay forwards the original packet keeping the original
+                # sender, so no packet_history row carries the relay's own id.
+                # Two anchors keep the candidate set honest: the shared last
+                # byte here, and a tight distance band between candidate and
+                # gateway (applied below, once positions are known).
                 direct_rows = cur.execute(
                     f"""
                     SELECT from_node_id, from_node_id & 0xFF AS byte,
@@ -264,12 +268,17 @@ def get_node_reach(node_id: int, days: int = DEFAULT_WINDOW_DAYS) -> dict[str, A
                             "node_id": row["from_node_id"],
                             "hex_id": f"!{row['from_node_id']:08x}",
                             "last_byte": f"{row['byte']:02x}",
-                            "obs": row["direct_obs"],
+                            # obs counts THIS node's packets that arrived at
+                            # the gateway carrying this relay byte - the
+                            # relay's observed contribution, not the
+                            # candidate's own traffic.
+                            "obs": node_obs_by_pair[(gid, row["byte"])],
                         }
                     )
-            for cands in relay_by_gateway.values():
-                cands.sort(key=lambda c: -c["obs"])
-                del cands[MAX_RELAY_CANDIDATES:]
+
+        for cands in relay_by_gateway.values():
+            cands.sort(key=lambda c: -c["obs"])
+            del cands[MAX_RELAY_CANDIDATES:]
 
         # Names and positions for every relay candidate, so the table can link
         # them and the map can draw the gateway -> likely-relay edges.
