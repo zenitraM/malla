@@ -25,13 +25,20 @@
     #reachMap.reach-map-full { height: calc(100vh - 120px); }
     @media (max-width: 900px) { #reachMap { height: 320px; } }
     .reach-marker-tip {
-        background: transparent; color: #fff;
-        border: none; border-radius: 0; box-shadow: none;
-        font-size: 10px; font-weight: bold; padding: 0;
-        text-shadow: 0 1px 2px rgba(0, 0, 0, 0.5);
+        background: transparent; border: none; box-shadow: none; padding: 0;
+    }
+    .reach-marker-tip .num {
+        background: var(--malla-surface, var(--bs-body-bg));
+        border: 1px solid var(--malla-border, var(--bs-border-color));
+        border-radius: var(--malla-radius-sm, 3px);
+        padding: 2px 5px;
+        font-size: 13px;
+        font-weight: 700;
+        color: var(--malla-text, var(--bs-body-color));
+        box-shadow: var(--malla-shadow-xs, var(--bs-box-shadow-sm));
+        font-variant-numeric: tabular-nums;
     }
     .reach-marker-tip::before { display: none; }
-    .reach-map-legend { background: var(--bs-body-bg); padding: 6px 10px; border-radius: 6px; font-size: 11px; box-shadow: 0 1px 4px #0003; }
 </style>
 {% endblock %}
 
@@ -45,7 +52,12 @@
         <li class="breadcrumb-item active" aria-current="page">Reach</li>
     </ol>
 </nav>
-    <h4 class="mb-0">Node reach — {{ node.node_name }}</h4>
+    <div class="node-hero">
+    <div class="d-flex flex-wrap align-items-center justify-content-between gap-3">
+        <h1 class="hero-title mb-0">
+            <span class="stat-icon position-static" aria-hidden="true"><i class="bi bi-broadcast-pin"></i></span>
+            Node reach — {{ node.node_name }}
+        </h1>
         <div class="btn-group btn-group-sm" role="group" aria-label="Window">
         {% set max_days = reach.retention_days or 30 %}
         {% for d in (7, 14, 30) %}
@@ -55,9 +67,9 @@
         {% endif %}
         {% endfor %}
         </div>
-        {% if reach.retention_days %}<span class="text-secondary small ms-2">capped by data retention ({{ reach.retention_days }}d)</span>{% endif %}
-</div>
+    </div>
 <p class="text-secondary small">Each transmitted packet is counted by how many different gateways heard it. The thresholds on this page are derived from this node's own reach distribution (quartiles), so they adapt to how well the node is heard.</p>
+    </div>
 
 {% if reach.total_packets == 0 %}
 <div class="alert alert-secondary">No reachable transmissions from this node in the last {{ reach.window_days }} days.</div>
@@ -171,6 +183,7 @@
             </tbody>
         </table>
         </div>
+    </div>
     </div>
 
 {% set has_map = reach.node_position or reach.gateways | selectattr('lat') | list | length > 0 %}
@@ -384,13 +397,15 @@ new Chart(chartIn('reachHourly'), {
                 backgroundColor: window.ChartTheme.fade(palette.bar, 0.15), pointRadius: 3,
                 _hidden: true,
             })),
-            { label: 'median gateways per packet', type: 'line',
-              data: hours.map(h => hourlyMap[h]?.median_reach ?? null),
-              borderColor: palette.ok, backgroundColor: palette.ok, pointRadius: 3, tension: 0.3 },
-            { label: 'average gateways per packet', type: 'line',
-              data: hours.map(h => hourlyMap[h]?.avg_reach ?? null),
+            { label: 'median gateways per packet', type: 'line', showLine: true,
+              data: hours.map(h => ({ x: h, y: hourlyMap[h]?.median_reach ?? null })),
+              borderColor: palette.ok, backgroundColor: palette.ok,
+              borderWidth: 2.5, pointRadius: 3.5, pointHoverRadius: 5, tension: 0.35,
+              spanGaps: true },
+            { label: 'average gateways per packet', type: 'line', showLine: true,
+              data: hours.map(h => ({ x: h, y: hourlyMap[h]?.avg_reach ?? null })),
               borderColor: palette.wide, backgroundColor: palette.wide, borderDash: [6, 4],
-              pointRadius: 0, tension: 0.3 },
+              borderWidth: 2, pointRadius: 0, tension: 0.35, spanGaps: true },
         ],
     },
     options: {
@@ -491,7 +506,7 @@ new Chart(chartIn('reachHourly'), {
             color: hopColor(g.avg_hops), fillColor: hopColor(g.avg_hops),
             fillOpacity: 0.45
         }).addTo(map)
-          .bindTooltip(`${g.avg_hops != null ? Math.round(g.avg_hops) : '?'}`, {
+          .bindTooltip(`<span class="num">${g.avg_hops != null ? Math.round(g.avg_hops) : '?'}</span>`, {
               permanent: true, direction: 'center', className: 'reach-marker-tip'
           })
           .bindPopup(`<b>${g.name || g.gateway_id}</b><br>` +
