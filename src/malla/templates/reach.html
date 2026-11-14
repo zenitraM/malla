@@ -40,10 +40,10 @@
     #reachMap.reach-map-full { height: calc(100vh - 120px); }
     @media (max-width: 900px) { #reachMap { height: 320px; } }
     .reach-marker-tip {
-        background: transparent; color: var(--bs-body-color);
+        background: transparent; color: #fff;
         border: none; border-radius: 0; box-shadow: none;
-        font-size: 9px; font-weight: 700; padding: 0;
-        text-shadow: 0 0 3px var(--bs-body-bg), 0 0 3px var(--bs-body-bg);
+        font-size: 10px; font-weight: bold; padding: 0;
+        text-shadow: 0 1px 2px rgba(0, 0, 0, 0.5);
     }
     .reach-marker-tip::before { display: none; }
     .reach-map-legend { background: var(--bs-body-bg); padding: 6px 10px; border-radius: 6px; font-size: 11px; box-shadow: 0 1px 4px #0003; }
@@ -86,37 +86,6 @@
     {% set with_dist = reach.gateways | selectattr('distance_km', 'none') | list | length %}
     <div class="reach-card"><div class="v">{{ (reach.gateways | length - with_dist) }}<small> of {{ reach.gateways | length }}</small></div><div class="l">listeners with known distance</div></div>
 </div>
-
-<div class="reach-section">
-    <h6>Reach over time</h6>
-    <div class="hint">Bars: median gateways per packet that day. Lines: % of packets heard by at least this node's Q1 ({{ reach.robust_threshold }} gw) and Q3 ({{ reach.wide_threshold }} gw) audience.</div>
-    <div id="reachTimeline" style="height: 300px;"></div>
-</div>
-
-<div class="reach-grid">
-    <div class="reach-section">
-        <h6>Audience distribution</h6>
-        <div class="hint">How many packets were heard by exactly N gateways. The shape tells whether reach is consistent (tight peak) or erratic (long flat tail).</div>
-        <div id="reachHistogram" style="height: 240px;"></div>
-    </div>
-
-    <div class="reach-section">
-        <h6>Audience concentration</h6>
-        <div class="hint">Share of all gateway receptions explained by the top-N gateways. A steep curve means your reach depends on few listeners; a flat curve means broad redundancy.</div>
-        <div id="reachCoverage" style="height: 240px;"></div>
-    </div>
-</div>
-
-{% set has_map = reach.node_position or reach.gateways | selectattr('lat') | list | length > 0 %}
-{% if has_map %}
-<div class="reach-section" style="position: relative;">
-    <h6>Reach map</h6>
-    <div class="hint">Bubble size: share of this node's packets the gateway hears. Colour: hop depth (green = direct, red = deep). Faint lines: gateway to its likely relay, coloured by the same scale.</div>
-    <div id="reachMap"></div>
-</div>
-{% endif %}
-
-<div class="reach-grid-gw">
     <div class="reach-section">
         <h6>Who hears this node <span class="badge bg-secondary">{{ reach.gateways | length }}</span></h6>
         <div class="hint">Every gateway that heard this node, by share of packets heard, with average hop depth and signal quality. Hover a name for node details; click the packet count to open those packets filtered by this sender and gateway.</div>
@@ -161,7 +130,37 @@
         </table>
         </div>
     </div>
+
+{% set has_map = reach.node_position or reach.gateways | selectattr('lat') | list | length > 0 %}
+{% if has_map %}
+<div class="reach-section" style="position: relative;">
+    <h6>Reach map</h6>
+    <div class="hint">Bubble size: share of this node's packets the gateway hears. Colour: hop depth (green = direct, red = deep). Faint lines: gateway to its likely relay, coloured by the same scale.</div>
+    <div id="reachMap"></div>
+
 </div>
+{% endif %}
+
+<div class="reach-section">
+    <h6>Reach over time</h6>
+    <div class="hint">Bars: median gateways per packet that day. Lines: % of packets heard by at least this node's Q1 ({{ reach.robust_threshold }} gw) and Q3 ({{ reach.wide_threshold }} gw) audience.</div>
+    <div id="reachTimeline" style="height: 300px;"></div>
+</div>
+
+<div class="reach-grid">
+    <div class="reach-section">
+        <h6>Audience distribution</h6>
+        <div class="hint">How many packets were heard by exactly N gateways. The shape tells whether reach is consistent (tight peak) or erratic (long flat tail).</div>
+        <div id="reachHistogram" style="height: 240px;"></div>
+    </div>
+
+    <div class="reach-section">
+        <h6>Audience concentration</h6>
+        <div class="hint">Share of all gateway receptions explained by the top-N gateways. A steep curve means your reach depends on few listeners; a flat curve means broad redundancy.</div>
+        <div id="reachCoverage" style="height: 240px;"></div>
+    </div>
+</div>
+
 
 <div class="reach-section">
     <h6>How deep it travels</h6>
@@ -362,7 +361,7 @@ Plotly.newPlot('reachHourly', [
               permanent: true, direction: 'center', className: 'reach-marker-tip'
           })
           .bindPopup(`<b>${g.name || g.gateway_id}</b><br>` +
-              `<span style="opacity:.65">${g.gateway_id} · ${g.short_name || ''}</span><br>` +
+              `<span style="opacity:.65"><a href="/node/${g.gateway_id.slice(1)}">${g.gateway_id}</a> · ${g.short_name || ''}</span><br>` +
               `${g.pct}% of packets · ${g.avg_hops ?? '?'} avg hops · ${g.distance_km ?? '?'} km`);
         // Enlace visual nodo->gateway para los oyentes significativos.
         if (nodePos && g.pct >= 1) {
@@ -383,7 +382,7 @@ Plotly.newPlot('reachHourly', [
                 fillColor: hopColor(g.avg_hops), fillOpacity: 0.8
             }).addTo(map)
               .bindPopup(`<b>${c.node_name || c.hex_id}</b><br>` +
-                  `<span style="opacity:.65">${c.hex_id} · byte 0x${c.last_byte} · ${c.short_name || ''}</span><br>` +
+                  `<span style="opacity:.65"><a href="/node/${c.node_id}">${c.hex_id}</a> · byte 0x${c.last_byte} · ${c.short_name || ''}</span><br>` +
                   `likely relay for ${g.name || g.gateway_id} · ${c.obs} packet${c.obs === 1 ? '' : 's'}`);
         });
     });
