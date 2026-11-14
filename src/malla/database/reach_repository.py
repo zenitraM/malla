@@ -352,7 +352,8 @@ def get_node_reach(node_id: int, days: int = DEFAULT_WINDOW_DAYS) -> dict[str, A
             gateways.append(
                 {
                     "gateway_id": gid,
-                    "name": names.get(gid),
+                    "name": names.get(gid, (gid, gid))[0],
+                    "short_name": names.get(gid, ("", gid[-4:]))[1],
                     "heard": heard,
                     "pct": round(100 * heard / total_packets, 1),
                     "avg_hops": round(avg_hops, 2) if avg_hops is not None else None,
@@ -489,8 +490,8 @@ def _relative_time(epoch: float | None) -> str:
     return f"{int(delta // 86400)}d ago"
 
 
-def _resolve_gateway_names(cur, gateway_ids: list[str]) -> dict[str, str]:
-    """Resolve '!hex' gateway ids to node long/short names via node_info."""
+def _resolve_gateway_names(cur, gateway_ids: list[str]) -> dict[str, tuple[str, str]]:
+    """Resolve '!hex' gateway ids to (long_name, short_name) via node_info."""
     ints: list[int] = []
     for gid in gateway_ids:
         try:
@@ -511,7 +512,10 @@ def _resolve_gateway_names(cur, gateway_ids: list[str]) -> dict[str, str]:
         """,
         ints,
     ).fetchall()
-    return {r["gid"]: (r["long_name"] or r["short_name"] or r["gid"]) for r in rows}
+    return {
+        r["gid"]: (r["long_name"] or r["gid"], r["short_name"] or r["gid"][-4:])
+        for r in rows
+    }
 
 
 def _resolve_node_position(cur, node_id: int) -> tuple[float, float] | None:

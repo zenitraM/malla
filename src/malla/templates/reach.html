@@ -37,9 +37,16 @@
     }
     .reach-mono { font-variant-numeric: tabular-nums; }
     #reachMap { height: 420px; border-radius: 8px; }
+    #reachMap.reach-map-full { height: calc(100vh - 120px); }
     @media (max-width: 900px) { #reachMap { height: 320px; } }
+    .reach-marker-tip {
+        background: var(--bs-body-bg); color: var(--bs-body-color);
+        border: 1px solid var(--bs-border-color); border-radius: 4px;
+        box-shadow: 0 1px 3px #0004; font-size: 10px; font-weight: 600;
+        padding: 1px 5px;
+    }
+    .reach-marker-tip::before { display: none; }
     .reach-map-legend { background: var(--bs-body-bg); padding: 6px 10px; border-radius: 6px; font-size: 11px; box-shadow: 0 1px 4px #0003; }
-    .reach-map-legend .sw { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin: 0 4px 0 8px; vertical-align: middle; }
 </style>
 {% endblock %}
 
@@ -102,10 +109,12 @@
 
 {% set has_map = reach.node_position or reach.gateways | selectattr('lat') | list | length > 0 %}
 {% if has_map %}
-<div class="reach-section">
+<div class="reach-section" style="position: relative;">
     <h6>Reach map</h6>
     <div class="hint">Bubble size: share of this node's packets the gateway hears. Colour: hop depth (green = direct, red = deep). Faint lines: gateway to its likely relay, coloured by the same scale.</div>
     <div id="reachMap"></div>
+    <button type="button" id="reachMapExpand" class="btn btn-sm btn-outline-secondary reach-map-expand"
+            title="Toggle full-screen height">⛶</button>
 </div>
 {% endif %}
 
@@ -196,29 +205,39 @@ const base = {
     legend: { font: { color: colors.text, size: 10 } },
 };
 
+const hoverBase = {
+    hovermode: 'x unified',
+    hoverlabel: { font: { size: 11 } },
+};
 Plotly.newPlot('reachTimeline', [
-    { x: labels, y: reach.timeline.map(t => t.median_reach), name: 'median gateways',
-      type: 'bar', marker: { color: colors.bar }, opacity: 0.35 },
-    { x: labels, y: reach.timeline.map(t => t.robust_pct), name: `% ≥ ${reach.robust_threshold} gw (Q1)`,
-      type: 'scatter', mode: 'lines+markers', line: { color: colors.ok }, yaxis: 'y2' },
-    { x: labels, y: reach.timeline.map(t => t.wide_pct), name: `% ≥ ${reach.wide_threshold} gw (Q3)`,
-      type: 'scatter', mode: 'lines+markers', line: { color: colors.wide }, yaxis: 'y2' },
-], { ...base, margin: { l: 40, r: 44, t: 26, b: 26 },
+    { x: labels, y: reach.timeline.map(t => t.median_reach), name: 'median gateways per packet',
+      type: 'bar', marker: { color: colors.bar }, opacity: 0.35,
+      hovertemplate: '%{fullData.name}: %{y:.1f} gateways<extra>%{x}</extra>' },
+    { x: labels, y: reach.timeline.map(t => t.robust_pct), name: `% of packets heard by ≥ ${reach.robust_threshold} gateways (this node's Q1)`,
+      type: 'scatter', mode: 'lines+markers', line: { color: colors.ok }, yaxis: 'y2',
+      hovertemplate: '%{fullData.name}: %{y:.0f}%<extra>%{x}</extra>' },
+    { x: labels, y: reach.timeline.map(t => t.wide_pct), name: `% of packets heard by ≥ ${reach.wide_threshold} gateways (Q3)`,
+      type: 'scatter', mode: 'lines+markers', line: { color: colors.wide }, yaxis: 'y2',
+      hovertemplate: '%{fullData.name}: %{y:.0f}%<extra>%{x}</extra>' },
+], { ...base, ...hoverBase, margin: { l: 40, r: 44, t: 26, b: 26 },
      showlegend: true, legend: { orientation: 'h', y: 1.22 },
      yaxis: { title: 'gateways', rangemode: 'tozero', gridcolor: colors.grid },
      yaxis2: { title: '% of packets', overlaying: 'y', side: 'right', range: [0, 105] } });
 
 const histX = reach.reach_histogram.map(h => h.gateways);
 Plotly.newPlot('reachHistogram', [
-    { x: histX, y: reach.reach_histogram.map(h => h.packets), type: 'bar',
-      marker: { color: histX.map(n => n >= reach.wide_threshold ? colors.wide : n >= reach.robust_threshold ? colors.ok : '#adb5bd') } },
+    { x: histX, y: reach.reach_histogram.map(h => h.packets), name: 'packets',
+      type: 'bar',
+      marker: { color: histX.map(n => n >= reach.wide_threshold ? colors.wide : n >= reach.robust_threshold ? colors.ok : '#adb5bd') },
+      hovertemplate: '%{y} packets were heard by exactly %{x} gateways<extra></extra>' },
 ], { ...base, margin: { l: 40, r: 10, t: 8, b: 32 },
      xaxis: { title: 'gateways heard', dtick: 5, gridcolor: colors.grid },
      yaxis: { title: 'packets', gridcolor: colors.grid }, bargap: 0.05 });
 
 Plotly.newPlot('reachCoverage', [
     { x: reach.gateway_coverage.map(c => c.gateways), y: reach.gateway_coverage.map(c => c.pct),
-      type: 'scatter', mode: 'lines+markers', fill: 'tozeroy', line: { color: colors.bar } },
+      name: 'share of receptions', type: 'scatter', mode: 'lines+markers', fill: 'tozeroy', line: { color: colors.bar },
+      hovertemplate: 'top %{x} gateways explain %{y:.1f}% of all receptions<extra></extra>' },
 ], { ...base, margin: { l: 40, r: 10, t: 8, b: 32 },
      xaxis: { title: 'top-N gateways', dtick: 1, gridcolor: colors.grid },
      yaxis: { title: '% of receptions', range: [0, 105], gridcolor: colors.grid } });
@@ -234,9 +253,11 @@ const hopScaleColor = h => {
 };
 Plotly.newPlot('reachHops', [
     { x: reach.hops.map(h => h.hops), y: reach.hops.map(h => h.pct), name: 'share of receptions',
-      type: 'bar', marker: { color: reach.hops.map(h => hopScaleColor(h.hops)) } },
-    { x: reach.hops.map(h => h.hops), y: reach.hops.map(h => h.avg_snr), name: 'avg SNR (dB)',
-      type: 'scatter', mode: 'lines+markers', line: { color: colors.info }, yaxis: 'y2' },
+      type: 'bar', marker: { color: reach.hops.map(h => hopScaleColor(h.hops)) },
+      hovertemplate: '%{y:.1f}% of receptions travelled %{x} hops<extra></extra>' },
+    { x: reach.hops.map(h => h.hops), y: reach.hops.map(h => h.avg_snr), name: 'avg SNR at that depth',
+      type: 'scatter', mode: 'lines+markers', line: { color: colors.info }, yaxis: 'y2',
+      hovertemplate: 'avg SNR after %{x} hops: %{y:.1f} dB<extra></extra>' },
 ], { ...base, margin: { l: 40, r: 44, t: 8, b: 32 },
      xaxis: { title: 'hops', dtick: 1, gridcolor: colors.grid },
      yaxis: { title: '% of receptions', gridcolor: colors.grid },
@@ -257,11 +278,13 @@ const scatterTraces = dayIdx.map((d, i) => ({
 }));
 Plotly.newPlot('reachHourly', [
     ...scatterTraces,
-    { x: hours, y: hours.map(h => hourlyMap[h]?.median_reach ?? null), name: 'median audience',
-      type: 'scatter', mode: 'lines+markers', line: { color: colors.ok, width: 3 } },
-    { x: hours, y: hours.map(h => hourlyMap[h]?.avg_reach ?? null), name: 'average audience',
-      type: 'scatter', mode: 'lines', line: { color: colors.wide, dash: 'dot' } },
-], { ...base, margin: { l: 40, r: 10, t: 8, b: 32 },
+    { x: hours, y: hours.map(h => hourlyMap[h]?.median_reach ?? null), name: 'median gateways per packet',
+      type: 'scatter', mode: 'lines+markers', line: { color: colors.ok, width: 3 },
+      hovertemplate: '%{fullData.name} at %{x}:00 UTC: %{y:.1f}<extra></extra>' },
+    { x: hours, y: hours.map(h => hourlyMap[h]?.avg_reach ?? null), name: 'average gateways per packet',
+      type: 'scatter', mode: 'lines', line: { color: colors.wide, dash: 'dot' },
+      hovertemplate: '%{fullData.name} at %{x}:00 UTC: %{y:.1f}<extra></extra>' },
+], { ...base, ...hoverBase, margin: { l: 40, r: 10, t: 8, b: 32 },
      xaxis: { title: 'hour (UTC)', dtick: 2, gridcolor: colors.grid },
      yaxis: { title: 'gateways', rangemode: 'tozero', gridcolor: colors.grid },
      showlegend: true, legend: { orientation: 'h', y: 1.2 } });
@@ -337,7 +360,12 @@ Plotly.newPlot('reachHourly', [
             color: hopColor(g.avg_hops), fillColor: hopColor(g.avg_hops),
             fillOpacity: 0.45
         }).addTo(map)
-          .bindPopup(`<b>${g.name || g.gateway_id}</b><br>${g.pct}% of packets · ${g.avg_hops ?? '?'} hops · ${g.distance_km ?? '?'} km`);
+          .bindTooltip(`${g.short_name || (g.gateway_id || '').slice(-4)} · ${g.avg_hops ?? '?'}h`, {
+              permanent: true, direction: 'center', className: 'reach-marker-tip'
+          })
+          .bindPopup(`<b>${g.name || g.gateway_id}</b><br>` +
+              `<span style="opacity:.65">${g.gateway_id}</span><br>` +
+              `${g.pct}% of packets · ${g.avg_hops ?? '?'} avg hops · ${g.distance_km ?? '?'} km`);
         // Enlace visual nodo->gateway para los oyentes significativos.
         if (nodePos && g.pct >= 1) {
             L.polyline([nodePos, [g.lat, g.lon]], {
@@ -356,7 +384,12 @@ Plotly.newPlot('reachHourly', [
                 radius: 4, weight: 1, color: hopColor(g.avg_hops),
                 fillColor: hopColor(g.avg_hops), fillOpacity: 0.8
             }).addTo(map)
-              .bindPopup(`<b>${c.node_name || c.hex_id}</b><br>likely relay for ${g.name || g.gateway_id}`);
+              .bindTooltip(`${c.short_name || c.hex_id.slice(-4)}`, {
+                  permanent: true, direction: 'top', className: 'reach-marker-tip'
+              })
+              .bindPopup(`<b>${c.node_name || c.hex_id}</b><br>` +
+                  `<span style="opacity:.65">${c.hex_id} · byte 0x${c.last_byte}</span><br>` +
+                  `likely relay for ${g.name || g.gateway_id} · ${c.obs} packet${c.obs === 1 ? '' : 's'}`);
         });
     });
     if (nodePos) {
@@ -392,6 +425,15 @@ Plotly.newPlot('reachHourly', [
         chip.addTo(map);
     }
     map.fitBounds(bounds, {padding: [30, 30]});
+    // Toggle full-screen height: Leaflet needs invalidateSize after the change.
+    const expandBtn = document.getElementById('reachMapExpand');
+    expandBtn.addEventListener('click', () => {
+        const el = document.getElementById('reachMap');
+        el.classList.toggle('reach-map-full');
+        expandBtn.classList.toggle('btn-primary', el.classList.contains('reach-map-full'));
+        expandBtn.classList.toggle('btn-outline-secondary');
+        setTimeout(() => map.invalidateSize(), 60);
+    });
 })();
 {% endif %}
 </script>
