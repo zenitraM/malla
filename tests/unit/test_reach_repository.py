@@ -231,3 +231,20 @@ def test_unique_gateway_count_is_not_capped(reach_db):
     assert report["unique_gateways"] == rr.MAX_GATEWAY_ROWS + 1
     assert len(report["gateways"]) == rr.MAX_GATEWAY_ROWS
     assert all(g["gateway_id"] for g in report["gateways"])
+
+
+def test_retention_cap_converts_hours_to_whole_days(monkeypatch):
+    """360h of retention is 15 days, not a 1-day report window."""
+    from malla import config as config_module
+
+    class _Cfg:
+        data_retention_hours = 360
+
+    monkeypatch.setattr(config_module, "get_config", lambda: _Cfg())
+    assert rr._retention_cap_days() == 15
+
+    _Cfg.data_retention_hours = 36
+    assert rr._retention_cap_days() == 2
+
+    _Cfg.data_retention_hours = 0
+    assert rr._retention_cap_days() == 0

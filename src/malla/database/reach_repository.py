@@ -86,7 +86,9 @@ def _retention_cap_days() -> int:
         from ..config import get_config
 
         hours = get_config().data_retention_hours or 0
-        return max(1, hours // 86400) if hours else 0
+        # Retention is configured in hours, so round UP to whole days: a
+        # 360h (15d) retention must not degrade to a 1-day report window.
+        return max(1, (hours + 23) // 24) if hours else 0
     except Exception:  # noqa: BLE001 - config must never break the report
         return 0
 
