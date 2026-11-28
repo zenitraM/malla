@@ -354,3 +354,34 @@ def test_hop_distribution_counts_real_hops(temp_database, monkeypatch):
     counts = {row["hops"]: row["count"] for row in distribution}
 
     assert counts == {0: 2, 1: 1, 3: 1}
+
+
+def test_node_activity_prefers_hourly_rollup(temp_database, monkeypatch):
+    """The 24h activity distribution reads node_hour_rollup when present."""
+    monkeypatch.setenv("MALLA_DATABASE_FILE", temp_database)
+
+    now = time.time()
+    _reset_data(temp_database, packets=[], nodes=[])
+
+    hour = int(now // 3600)
+    conn = sqlite3.connect(temp_database)
+    conn.executemany(
+        "INSERT INTO node_hour_rollup (hour_epoch, node_id, packet_count) "
+        "VALUES (?, ?, ?)",
+        [
+            (hour - 1, 1, 150),  # very active (>100)
+            (hour - 2, 1, 1),
+            (hour - 1, 2, 5),  # lightly active (<=10)
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    stats = AnalyticsService._get_node_activity_statistics(
+        {}, now - 24 * HOUR, now - 7 * DAY
+    )
+
+    assert stats["active_nodes"] == 2
+    assert stats["activity_distribution"]["very_active"] == 1
+    assert stats["activity_distribution"]["lightly_active"] == 1
+    assert stats["nodes_seen_7d"] == 2

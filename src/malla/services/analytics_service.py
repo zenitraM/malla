@@ -205,28 +205,60 @@ class AnalyticsService:
 
         where_clause = " AND ".join(where_conditions)
 
-        # Get node activity distribution using SQL aggregation
-        cursor.execute(
-            f"""
-            WITH node_activity AS (
-                SELECT
-                    from_node_id,
-                    COUNT(*) as packet_count
-                FROM packet_history
-                WHERE from_node_id IS NOT NULL AND {where_clause}
-                GROUP BY from_node_id
-            )
-            SELECT
-                COUNT(*) as active_nodes,
-                SUM(CASE WHEN packet_count > 100 THEN 1 ELSE 0 END) as very_active,
-                SUM(CASE WHEN packet_count > 10 AND packet_count <= 100 THEN 1 ELSE 0 END) as moderately_active,
-                SUM(CASE WHEN packet_count >= 1 AND packet_count <= 10 THEN 1 ELSE 0 END) as lightly_active
-            FROM node_activity
-        """,
-            params,
+        # Get node activity distribution using SQL aggregation. The
+        # capture-maintained hourly rollup holds (node, packets) rows already
+        # summed per hour, so the trailing-24h distribution reads thousands of
+        # rows instead of grouping the multi-gigabyte packet table. The live
+        # query remains the fallback for a fresh/backfilling database, and is
+        # the only path when gateway/node/hop filters narrow the set.
+        activity_row = None
+        uses_filters = bool(
+            filters.get("gateway_id")
+            or filters.get("from_node")
+            or filters.get("hop_count") is not None
         )
+        if not uses_filters:
+            hour_floor = int(since_timestamp // 3600)
+            activity_row = cursor.execute(
+                """
+                WITH node_activity AS (
+                    SELECT node_id, SUM(packet_count) as packet_count
+                    FROM node_hour_rollup
+                    WHERE hour_epoch >= ?
+                    GROUP BY node_id
+                )
+                SELECT
+                    COUNT(*) as active_nodes,
+                    SUM(CASE WHEN packet_count > 100 THEN 1 ELSE 0 END) as very_active,
+                    SUM(CASE WHEN packet_count > 10 AND packet_count <= 100 THEN 1 ELSE 0 END) as moderately_active,
+                    SUM(CASE WHEN packet_count >= 1 AND packet_count <= 10 THEN 1 ELSE 0 END) as lightly_active
+                FROM node_activity
+            """,
+                (hour_floor,),
+            ).fetchone()
 
-        activity_row = cursor.fetchone()
+        if not activity_row or not activity_row["active_nodes"]:
+            cursor.execute(
+                f"""
+                WITH node_activity AS (
+                    SELECT
+                        from_node_id,
+                        COUNT(*) as packet_count
+                    FROM packet_history
+                    WHERE from_node_id IS NOT NULL AND {where_clause}
+                    GROUP BY from_node_id
+                )
+                SELECT
+                    COUNT(*) as active_nodes,
+                    SUM(CASE WHEN packet_count > 100 THEN 1 ELSE 0 END) as very_active,
+                    SUM(CASE WHEN packet_count > 10 AND packet_count <= 100 THEN 1 ELSE 0 END) as moderately_active,
+                    SUM(CASE WHEN packet_count >= 1 AND packet_count <= 10 THEN 1 ELSE 0 END) as lightly_active
+                FROM node_activity
+            """,
+                params,
+            )
+
+            activity_row = cursor.fetchone()
 
         # Nodes heard from in the trailing 7 days — the reference roster for
         # activity ratios. node_info only ever grows (every node ever seen),
@@ -237,15 +269,26 @@ class AnalyticsService:
         if filters.get("gateway_id"):
             seen_filter = " AND gateway_id = ?"
             seen_params.append(filters["gateway_id"])
-        cursor.execute(
-            f"""
-            SELECT COUNT(DISTINCT from_node_id) as nodes_seen_7d
-            FROM packet_history
-            WHERE timestamp >= ? AND from_node_id IS NOT NULL{seen_filter}
-        """,
-            seen_params,
-        )
-        nodes_seen_7d = cursor.fetchone()["nodes_seen_7d"] or 0
+        nodes_seen_7d = 0
+        if not seen_filter:
+            nodes_seen_7d = (
+                cursor.execute(
+                    "SELECT COUNT(DISTINCT node_id) FROM node_hour_rollup "
+                    "WHERE hour_epoch >= ?",
+                    (int(seven_days_ago // 3600),),
+                ).fetchone()[0]
+                or 0
+            )
+        if not nodes_seen_7d:
+            cursor.execute(
+                f"""
+                SELECT COUNT(DISTINCT from_node_id) as nodes_seen_7d
+                FROM packet_history
+                WHERE timestamp >= ? AND from_node_id IS NOT NULL{seen_filter}
+            """,
+                seen_params,
+            )
+            nodes_seen_7d = cursor.fetchone()["nodes_seen_7d"] or 0
         conn.close()
 
         active_nodes = activity_row["active_nodes"] or 0

@@ -22,11 +22,11 @@ def dashboard():
         # Get basic dashboard stats
         stats = DashboardRepository.get_stats()
 
-        # Get gateway statistics from the new cached service
+        # Get gateway count from the quarter rollup (the full statistics
+        # distribution is only needed on the gateway pages).
         from ..services.gateway_service import GatewayService
 
-        gateway_stats = GatewayService.get_gateway_statistics(hours=24)
-        gateway_count = gateway_stats.get("total_gateways", 0)
+        gateway_count = GatewayService.get_gateway_count(hours=24)
 
         return render_template(
             "dashboard.html",
