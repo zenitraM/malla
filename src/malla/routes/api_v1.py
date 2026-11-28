@@ -2152,7 +2152,7 @@ def stats_summary() -> Response:
     tz_offset = _parse_int("tz_offset", 0) or 0
     tz_offset = max(-720, min(840, tz_offset))
 
-    dashboard = DashboardRepository.get_stats(include_packet_types=False)
+    dashboard = DashboardRepository.get_stats()
     analytics = AnalyticsService.get_analytics_data()
     timeline = AnalyticsService.get_activity_timeline(
         range_key=range_key, tz_offset_minutes=tz_offset

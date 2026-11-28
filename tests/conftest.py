@@ -11,6 +11,10 @@ import time
 import pytest
 from flask import jsonify
 
+# App creation spawns a best-effort dashboard cache warmer; the test suite
+# drives its own fixtures and must not have background scans racing them.
+os.environ.setdefault("MALLA_DISABLE_CACHE_WARM", "1")
+
 from malla.config import AppConfig
 
 # Import the application factory

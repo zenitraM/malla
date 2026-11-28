@@ -187,6 +187,35 @@ def make_json_safe(obj):
         return obj
 
 
+def _warm_dashboard_caches(app: Flask) -> None:
+    """Populate the heavy dashboard caches outside the request path.
+
+    A freshly booted gunicorn worker has empty in-process caches; the
+    dashboard's first visitor would otherwise pay the cold aggregation over
+    the multi-gigabyte packet table (seconds to tens of seconds). Warming in
+    a daemon thread after startup means requests hit (or stale-serve) the
+    caches instead. Staggered per worker so the four probes do not all scan
+    at the same instant.
+    """
+    try:
+        time.sleep(3 + (os.getpid() % 7))
+        from .database.repositories import DashboardRepository
+        from .services.analytics_service import AnalyticsService
+
+        with app.app_context():
+            try:
+                AnalyticsService.get_analytics_data()
+            except Exception as exc:  # noqa: BLE001 - warming is best-effort
+                logger.info("Dashboard cache warm skipped (analytics): %s", exc)
+            try:
+                # Same key the landing page and the v1 summary read.
+                DashboardRepository.get_stats()
+            except Exception as exc:  # noqa: BLE001 - warming is best-effort
+                logger.info("Dashboard cache warm skipped (stats): %s", exc)
+    except Exception:  # noqa: BLE001 - never let warming affect startup
+        logger.debug("Dashboard cache warm failed", exc_info=True)
+
+
 def create_app(cfg: AppConfig | None = None):  # noqa: D401
     """Create and configure the Flask application.
 
@@ -479,6 +508,17 @@ def create_app(cfg: AppConfig | None = None):  # noqa: D401
                 "routes": "HTTP request handling",
             },
         }
+
+    if os.environ.get("MALLA_DISABLE_CACHE_WARM") != "1":
+        try:
+            threading.Thread(
+                target=_warm_dashboard_caches,
+                args=(app,),
+                name="malla-dashboard-warm",
+                daemon=True,
+            ).start()
+        except Exception:  # noqa: BLE001 - app creation must not fail
+            logger.debug("Dashboard cache warm thread not started", exc_info=True)
 
     logger.info("Flask application created successfully")
     return app

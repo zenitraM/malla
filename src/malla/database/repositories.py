@@ -279,27 +279,19 @@ def _store_relay_candidates(
 # view, so a short TTL cache keeps the common case O(1) while the numbers stay
 # fresh to within a few seconds. Keyed by gateway_id (None => site-wide).
 DASHBOARD_STATS_CACHE_TTL_SECONDS = 30
-_dashboard_stats_cache: dict[tuple[str | None, bool], tuple[float, dict[str, Any]]] = {}
+_dashboard_stats_cache: dict[str | None, tuple[float, dict[str, Any]]] = {}
 
 
 class DashboardRepository:
     """Repository for dashboard statistics."""
 
     @staticmethod
-    def get_stats(
-        gateway_id: str | None = None, *, include_packet_types: bool = True
-    ) -> dict[str, Any]:
-        """Get overview statistics for the dashboard using optimized single query.
-
-        ``include_packet_types=False`` skips the 24h portnum GROUP BY for
-        callers that only consume the KPI scalars (e.g. the v1 summary, which
-        obtains the transport breakdown from AnalyticsService).
-        """
+    def get_stats(gateway_id: str | None = None) -> dict[str, Any]:
+        """Get overview statistics for the dashboard using optimized single query."""
         logger.info(f"Getting dashboard stats with gateway_id={gateway_id}")
 
         now = time.time()
-        cache_key = (gateway_id, include_packet_types)
-        cached = _dashboard_stats_cache.get(cache_key)
+        cached = _dashboard_stats_cache.get(gateway_id)
         if cached is not None:
             cached_at, cached_stats = cached
             if now - cached_at <= DASHBOARD_STATS_CACHE_TTL_SECONDS:
@@ -414,23 +406,19 @@ class DashboardRepository:
                 cursor.execute("SELECT COUNT(*) as total FROM packet_history")
             total_packets_all_time = cursor.fetchone()["total"]
 
-            # Get packet types separately (more efficient than JSON
-            # aggregation in SQLite). Skipped when the caller only wants KPIs:
-            # the 24h GROUP BY is several seconds on a large database.
-            packet_types: list[dict[str, Any]] = []
-            if include_packet_types:
-                cursor.execute(
-                    f"""
-                    SELECT portnum_name, COUNT(*) as count
-                    FROM packet_history {_pinned_index_hint("idx_packet_history_portnum_time")}
-                    WHERE portnum_name IS NOT NULL AND timestamp > ?{gateway_filter}
-                    GROUP BY portnum_name
-                    ORDER BY count DESC
-                """,
-                    [twenty_four_hours_ago] + gateway_params,
-                )
+            # Get packet types separately (more efficient than JSON aggregation in SQLite)
+            cursor.execute(
+                f"""
+                SELECT portnum_name, COUNT(*) as count
+                FROM packet_history {_pinned_index_hint("idx_packet_history_portnum_time")}
+                WHERE portnum_name IS NOT NULL AND timestamp > ?{gateway_filter}
+                GROUP BY portnum_name
+                ORDER BY count DESC
+            """,
+                [twenty_four_hours_ago] + gateway_params,
+            )
 
-                packet_types = [dict(row) for row in cursor.fetchall()]
+            packet_types = [dict(row) for row in cursor.fetchall()]
 
             conn.close()
 
@@ -446,7 +434,7 @@ class DashboardRepository:
                 "success_rate": stats_row["success_rate"] or 0,
             }
 
-            _dashboard_stats_cache[cache_key] = (now, dict(stats))
+            _dashboard_stats_cache[gateway_id] = (now, dict(stats))
             return stats
 
         except Exception as e:
