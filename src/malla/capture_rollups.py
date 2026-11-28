@@ -55,6 +55,10 @@ DEFAULT_REFRESH_SECONDS = 60
 # enough to interleave with packet writes.
 BOOT_BUDGET_SEC = 5.0
 THREAD_SLICE_SEC = 15.0
+# Opportunistic maintenance must never stall the caller behind another
+# writer (capture, another web worker). One second is enough to pick up a
+# momentarily free lock; otherwise the next scheduled slice retries.
+OPPORTUNISTIC_LOCK_TIMEOUT_MS = 1000
 
 # Chunk sizes: id ranges for the latest-state merges (one transaction each),
 # hours/days per statement for the bucket folds.
@@ -723,17 +727,34 @@ def refresh(
     return stats
 
 
-def run_boot_refresh(db_path: str, *, budget_s: float = BOOT_BUDGET_SEC) -> bool:
-    """Budgeted catch-up chunk for process startup. Returns True when work done."""
+def run_boot_refresh(
+    db_path: str,
+    *,
+    budget_s: float = BOOT_BUDGET_SEC,
+    lock_timeout_ms: int = OPPORTUNISTIC_LOCK_TIMEOUT_MS,
+) -> bool:
+    """Budgeted catch-up chunk for process startup. Returns True when work done.
+
+    Every gunicorn worker runs this at boot; with the capture daemon also
+    refreshing, at most one process can hold the writer lock. Wait only
+    briefly for it and let the other refresher finish the chunk, instead of
+    blocking startup (and the first requests) for the full busy timeout.
+    """
     if not refresh_enabled():
         return False
-    conn = sqlite3.connect(db_path, timeout=30.0)
+    conn = sqlite3.connect(db_path, timeout=lock_timeout_ms / 1000)
     try:
-        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute(f"PRAGMA busy_timeout={lock_timeout_ms}")
         if not has_pending_work(conn):
             return False
         started = time.monotonic()
-        stats = refresh(conn, budget_s=budget_s)
+        try:
+            stats = refresh(conn, budget_s=budget_s)
+        except sqlite3.OperationalError as exc:
+            if "locked" in str(exc) or "busy" in str(exc):
+                logger.info("Rollup boot refresh skipped: another writer is active")
+                return False
+            raise
         logger.info(
             "Rollup boot refresh: %s in %.2fs", stats, time.monotonic() - started
         )
@@ -747,9 +768,11 @@ def _refresh_loop(db_path: str) -> None:
     while True:
         delay = interval
         try:
-            conn = sqlite3.connect(db_path, timeout=30.0)
+            conn = sqlite3.connect(
+                db_path, timeout=OPPORTUNISTIC_LOCK_TIMEOUT_MS / 1000
+            )
             try:
-                conn.execute("PRAGMA busy_timeout=30000")
+                conn.execute(f"PRAGMA busy_timeout={OPPORTUNISTIC_LOCK_TIMEOUT_MS}")
                 if has_pending_work(conn):
                     refresh(conn, budget_s=THREAD_SLICE_SEC)
                     if has_pending_work(conn):
