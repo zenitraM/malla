@@ -801,3 +801,89 @@ class TestMapLayout:
         )
         assert urls, "map never requested locations"
         assert "since=1970" in urls[-1], urls[-1]
+
+    @pytest.mark.e2e
+    def test_wheel_zoom_is_proportional_on_trackpads(self, page: Page, test_server_url):
+        """Trackpad streams zoom smoothly; a mouse notch steps by zoomDelta.
+
+        Leaflet's stock handler rounds every burst of wheel events up to a whole level,
+        which makes a single Mac trackpad swipe cross several levels. Continuous
+        trackpad input must instead zoom in fractions of a level, while a discrete
+        mouse-wheel notch keeps its fixed step.
+        """
+
+        # Capture the map instance: Leaflet keeps no public registry of maps.
+        page.add_init_script(
+            """
+            (() => {
+                let Leaflet;
+                Object.defineProperty(window, 'L', {
+                    configurable: true,
+                    get() { return Leaflet; },
+                    set(value) {
+                        Leaflet = value;
+                        value.Map.addInitHook(function () {
+                            (window.__maps = window.__maps || []).push(this);
+                        });
+                    },
+                });
+            })();
+            """
+        )
+        page.goto(f"{test_server_url}/map")
+        page.wait_for_selector("#mapLoading", state="hidden", timeout=DEFAULT_TIMEOUT)
+        page.wait_for_function("!!window.__maps && window.__maps.length > 0")
+        page.evaluate("() => { window.__map = window.__maps[0]; }")
+
+        def wheel(count: int, delta_y: int) -> None:
+            # Dispatch in one task (a single gesture) and wait two frames, by which
+            # time the handler's animation-frame flush has applied the zoom.
+            page.evaluate(
+                """([count, deltaY]) => new Promise((resolve) => {
+                    const container = window.__map.getContainer();
+                    const box = container.getBoundingClientRect();
+                    for (let i = 0; i < count; i++) {
+                        container.dispatchEvent(new WheelEvent('wheel', {
+                            deltaY, deltaMode: 0, bubbles: true, cancelable: true,
+                            clientX: box.left + box.width / 2,
+                            clientY: box.top + box.height / 2,
+                        }));
+                    }
+                    requestAnimationFrame(() => requestAnimationFrame(resolve));
+                })""",
+                [count, delta_y],
+            )
+
+        # The page fits the map to the loaded nodes shortly after load; wait until that
+        # settles so it cannot overwrite the zooms under test.
+        page.wait_for_timeout(3000)
+        zoom_start = None
+        stable = 0
+        for _ in range(50):
+            current = page.evaluate("() => window.__map.getZoom()")
+            stable = stable + 1 if current == zoom_start else 1
+            zoom_start = current
+            if stable >= 3:
+                break
+            page.wait_for_timeout(200)
+
+        # Trackpad: a burst of many small events.
+        wheel(30, -2)
+        page.wait_for_timeout(200)
+        stream_delta = page.evaluate("() => window.__map.getZoom()") - zoom_start
+        assert 0 < stream_delta < 1, (
+            f"trackpad stream should zoom smoothly, moved {stream_delta} levels"
+        )
+
+        # Mouse wheel: one discrete notch (pixel delta only a real wheel reports).
+        zoom_stream = zoom_start + stream_delta
+        wheel(1, -100)
+        page.wait_for_function(
+            "(target) => Math.abs(window.__map.getZoom() - target) < 1e-9",
+            arg=zoom_stream + 0.5,
+            timeout=5000,
+        )
+        notch_delta = page.evaluate("() => window.__map.getZoom()") - zoom_stream
+        assert notch_delta == pytest.approx(0.5, abs=1e-6), (
+            f"mouse notch should step by zoomDelta, moved {notch_delta}"
+        )
