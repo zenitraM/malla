@@ -374,18 +374,31 @@ class DashboardRepository:
             # Nodes heard from at least once in the trailing 7 days. This is the
             # denominator for the "network coverage" ratio shown on the dashboard:
             # node_info only ever grows (it remembers every node ever seen), so
-            # active/total would decay toward zero as the roster ages. Sourcing
-            # both sides of the ratio from packet_history keeps them consistent;
-            # the (timestamp, from_node_id) covering index makes this cheap.
-            cursor.execute(
-                f"""
-                SELECT COUNT(DISTINCT from_node_id) as nodes_seen_7d
-                FROM packet_history
-                WHERE timestamp > ? AND from_node_id IS NOT NULL{gateway_filter}
-            """,
-                [seven_days_ago] + gateway_params,
-            )
-            nodes_seen_7d = cursor.fetchone()["nodes_seen_7d"] or 0
+            # active/total would decay toward zero as the roster ages. The hourly
+            # capture rollup stores one (node, packets) row per hour, so the
+            # distinct over seven days reads a few hundred thousand index rows
+            # instead of scanning the packet table; the live query stays as the
+            # fallback for a fresh/backfilling database and for gateway filters.
+            nodes_seen_7d = 0
+            if not gateway_filter:
+                nodes_seen_7d = (
+                    cursor.execute(
+                        "SELECT COUNT(DISTINCT node_id) FROM node_hour_rollup "
+                        "WHERE hour_epoch >= ?",
+                        (int(seven_days_ago // 3600),),
+                    ).fetchone()[0]
+                    or 0
+                )
+            if not nodes_seen_7d:
+                cursor.execute(
+                    f"""
+                    SELECT COUNT(DISTINCT from_node_id) as nodes_seen_7d
+                    FROM packet_history
+                    WHERE timestamp > ? AND from_node_id IS NOT NULL{gateway_filter}
+                """,
+                    [seven_days_ago] + gateway_params,
+                )
+                nodes_seen_7d = cursor.fetchone()["nodes_seen_7d"] or 0
 
             # Get total packet count (all time) separately. Avoid a vestigial
             # "WHERE 1=1" when there is no gateway filter: with a bare COUNT(*)
@@ -409,7 +422,7 @@ class DashboardRepository:
                 cursor.execute(
                     f"""
                     SELECT portnum_name, COUNT(*) as count
-                    FROM packet_history
+                    FROM packet_history {_pinned_index_hint("idx_packet_history_portnum_time")}
                     WHERE portnum_name IS NOT NULL AND timestamp > ?{gateway_filter}
                     GROUP BY portnum_name
                     ORDER BY count DESC

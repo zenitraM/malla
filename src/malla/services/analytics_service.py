@@ -1018,7 +1018,7 @@ class AnalyticsService:
             SELECT
                 portnum_name,
                 COUNT(*) as count
-            FROM packet_history
+            FROM packet_history {_pinned_index_hint("idx_packet_history_portnum_time")}
             WHERE {where_clause}
             GROUP BY portnum_name
             ORDER BY count DESC
