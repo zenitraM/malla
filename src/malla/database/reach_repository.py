@@ -27,7 +27,7 @@ from collections import defaultdict
 from typing import Any
 
 from ..utils.geo_utils import calculate_distance
-from .connection import get_db_connection
+from .connection import get_db_connection, pinned_index_available
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +64,16 @@ MAX_RELAY_CANDIDATES = 3
 # A relay candidate with a known position must sit within this range of the
 # gateway it feeds; anything farther is a last-byte coincidence.
 MAX_RELAY_DISTANCE_KM = 60
+
+
+def _pinned_index_hint(name: str) -> str:
+    """``INDEXED BY <name>``, or empty while the index is still being built.
+
+    The capture daemon's BLOCKING migration builds ``packet_history`` indexes
+    over millions of rows; a hard pin would raise ``no such index`` for that
+    whole window. Same degradation contract as the node-detail queries.
+    """
+    return f"INDEXED BY {name}" if pinned_index_available(name) else ""
 
 
 def _retention_cap_days() -> int:
@@ -114,6 +124,7 @@ def get_node_reach(node_id: int, days: int = DEFAULT_WINDOW_DAYS) -> dict[str, A
             WHERE p.mesh_packet_id IN (
                 SELECT DISTINCT mesh_packet_id {packet_filter}
             )
+              AND p.gateway_id IS NOT NULL
             GROUP BY day, p.mesh_packet_id
             """,
             {"node": node_id, "since": since, "day_floor": day_floor},
@@ -191,6 +202,7 @@ def get_node_reach(node_id: int, days: int = DEFAULT_WINDOW_DAYS) -> dict[str, A
             WHERE p.mesh_packet_id IN (
                 SELECT DISTINCT mesh_packet_id {packet_filter}
             )
+              AND p.gateway_id IS NOT NULL
             GROUP BY p.gateway_id
             ORDER BY heard DESC
             LIMIT {MAX_GATEWAY_ROWS}
@@ -215,6 +227,7 @@ def get_node_reach(node_id: int, days: int = DEFAULT_WINDOW_DAYS) -> dict[str, A
                 SELECT DISTINCT mesh_packet_id {packet_filter}
             )
               AND p.relay_node IS NOT NULL AND p.relay_node != 0
+              AND p.gateway_id IS NOT NULL
             GROUP BY p.gateway_id, relay_byte
             ORDER BY obs DESC
             LIMIT {MAX_RELAY_PAIRS}
@@ -248,7 +261,7 @@ def get_node_reach(node_id: int, days: int = DEFAULT_WINDOW_DAYS) -> dict[str, A
                     SELECT from_node_id, from_node_id & 0xFF AS byte,
                            COUNT(DISTINCT mesh_packet_id) AS direct_obs
                     FROM packet_history
-                    INDEXED BY idx_packet_history_direct_gateway_lastbyte
+                    {_pinned_index_hint("idx_packet_history_direct_gateway_lastbyte")}
                     WHERE gateway_id = ?
                       AND (from_node_id & 0xFF) IN ({byte_placeholders})
                       AND hop_start = hop_limit
@@ -336,6 +349,19 @@ def get_node_reach(node_id: int, days: int = DEFAULT_WINDOW_DAYS) -> dict[str, A
 
         gateway_ids = [gid for gid, *_ in gateway_rows]
         names = _resolve_gateway_names(cur, gateway_ids)
+        # The stat tile must not inherit MAX_GATEWAY_ROWS: count every distinct
+        # gateway that heard the node, not just the rows rendered in the table.
+        unique_gateways = cur.execute(
+            f"""
+            SELECT COUNT(DISTINCT p.gateway_id)
+            FROM packet_history p
+            WHERE p.mesh_packet_id IN (
+                SELECT DISTINCT mesh_packet_id {packet_filter}
+            )
+              AND p.gateway_id IS NOT NULL
+            """,
+            {"node": node_id, "since": since},
+        ).fetchone()[0]
 
         node_pos = _resolve_node_position(cur, node_id)
         gw_positions = _resolve_gateway_positions(cur, gateway_ids)
@@ -450,7 +476,7 @@ def get_node_reach(node_id: int, days: int = DEFAULT_WINDOW_DAYS) -> dict[str, A
             "window_days": days,
             "retention_days": retention_days or None,
             "total_packets": total_packets,
-            "unique_gateways": len(gateway_ids),
+            "unique_gateways": unique_gateways,
             "median_reach": typical,
             "q1_reach": robust_threshold,
             "q3_reach": wide_threshold,
@@ -579,6 +605,7 @@ def _empty_report(days: int) -> dict[str, Any]:
         "window_days": days,
         "retention_days": _retention_cap_days() or None,
         "total_packets": 0,
+        "unique_gateways": 0,
         "median_reach": 0,
         "q1_reach": 0,
         "q3_reach": 0,

@@ -139,12 +139,12 @@
             <div class="stat-value">{{ direct_pcts | sum }}%</div>
         </div>
     </div>
-    {% set with_dist = reach.gateways | selectattr('distance_km', 'none') | list | length %}
+    {% set without_dist = reach.gateways | selectattr('distance_km', 'none') | list | length %}
     <div class="col-6 col-md-3">
         <div class="stat-tile h-100">
             <span class="stat-icon" aria-hidden="true"><i class="bi bi-geo-alt"></i></span>
             <div class="stat-label">Listeners with known distance</div>
-            <div class="stat-value">{{ (reach.gateways | length - with_dist) }}<span class="stat-hint d-inline ms-1">of {{ reach.gateways | length }}</span></div>
+            <div class="stat-value">{{ (reach.gateways | length - without_dist) }}<span class="stat-hint d-inline ms-1">of {{ reach.gateways | length }}</span></div>
         </div>
     </div>
 </div>
@@ -196,7 +196,7 @@
     </div>
     </div>
 
-{% set has_map = reach.node_position or reach.gateways | selectattr('lat') | list | length > 0 %}
+{% set has_map = reach.node_position or reach.gateways | selectattr('lat', 'ne', none) | list | length > 0 %}
 {% if has_map %}
 <div class="card mb-4" id="reachMapCard" style="position: relative;">
     
@@ -444,6 +444,26 @@ new Chart(chartIn('reachHourly'), {
     },
 });
 
+// Dark-mode toggles repaint the page without reloading; Chart.js colours were
+// baked from the theme at construction, so re-apply them to the live charts.
+function applyChartTheme() {
+    const t = window.ChartTheme.colors();
+    document.querySelectorAll('canvas').forEach(cv => {
+        const chart = Chart.getChart(cv);
+        if (!chart) return;
+        const legendLabels = chart.options.plugins && chart.options.plugins.legend
+            && chart.options.plugins.legend.labels;
+        if (legendLabels) legendLabels.color = t.text;
+        Object.values(chart.options.scales || {}).forEach(scale => {
+            if (scale.ticks) scale.ticks.color = t.tick;
+            if (scale.grid) scale.grid.color = t.grid;
+            if (scale.title) scale.title.color = t.text;
+        });
+        chart.update('none');
+    });
+}
+window.addEventListener('themeChanged', applyChartTheme);
+
 // Gateway table sorting: click a column header to sort by that metric,
 // second click toggles direction.
 (function () {
@@ -486,11 +506,11 @@ new Chart(chartIn('reachHourly'), {
 })();
 {% endif %}
 
-{% if reach.total_packets > 0 and (reach.node_position or reach.gateways | selectattr('lat') | list | length > 0) %}
+{% if reach.total_packets > 0 and (reach.node_position or reach.gateways | selectattr('lat', 'ne', none) | list | length > 0) %}
 (function reachMap() {
     const nodePos = reach.node_position;
     const gws = reach.gateways.filter(g => g.lat != null && g.lon != null);
-    if (!gws.length) return;
+    if (!gws.length && !nodePos) return;
     const map = L.map('reachMap', {...window.openFreeMapLeafletMapOptions});
     const overlay = createOpenFreeMapOverlay();
     if (overlay) overlay.addTo(map);
@@ -520,8 +540,8 @@ new Chart(chartIn('reachHourly'), {
               // pile up into one white blob on tight clusters.
               permanent: g.pct >= 5, direction: 'center', className: 'reach-marker-tip'
           })
-          .bindPopup(`<b>${g.name || g.gateway_id}</b><br>` +
-              `<span style="opacity:.65"><a href="/node/${g.gateway_id.slice(1)}">${g.gateway_id}</a> · ${g.short_name || ''}</span><br>` +
+          .bindPopup(`<b>${escapeHtml(g.name || g.gateway_id)}</b><br>` +
+              `<span style="opacity:.65"><a href="/node/${encodeURIComponent(String(g.gateway_id).slice(1))}">${escapeHtml(g.gateway_id)}</a> · ${escapeHtml(g.short_name || '')}</span><br>` +
               `${g.pct}% of packets · ${g.avg_hops ?? '?'} avg hops · ${g.distance_km ?? '?'} km`);
         // Enlace visual nodo->gateway para los oyentes significativos.
         if (nodePos && g.pct >= 1) {
@@ -536,14 +556,14 @@ new Chart(chartIn('reachHourly'), {
             L.polyline([[g.lat, g.lon], [c.lat, c.lon]], {
                 weight: 1.5, opacity: 0.5, color: hopColor(g.avg_hops), dashArray: '4 4'
             }).addTo(map)
-              .bindPopup(`<b>${g.name || g.gateway_id}</b> → <b>${c.short_name || c.node_name}</b><br>${c.obs} packet${c.obs === 1 ? '' : 's'} carried this relay byte`);
+              .bindPopup(`<b>${escapeHtml(g.name || g.gateway_id)}</b> → <b>${escapeHtml(c.short_name || c.node_name)}</b><br>${c.obs} packet${c.obs === 1 ? '' : 's'} carried this relay byte`);
             L.circleMarker([c.lat, c.lon], {
                 radius: 4, weight: 1, color: hopColor(g.avg_hops),
                 fillColor: hopColor(g.avg_hops), fillOpacity: 0.8
             }).addTo(map)
-              .bindPopup(`<b>${c.node_name || c.hex_id}</b><br>` +
-                  `<span style="opacity:.65"><a href="/node/${c.node_id}">${c.hex_id}</a> · byte 0x${c.last_byte} · ${c.short_name || ''}</span><br>` +
-                  `likely relay for ${g.name || g.gateway_id} · ${c.obs} packet${c.obs === 1 ? '' : 's'}`);
+              .bindPopup(`<b>${escapeHtml(c.node_name || c.hex_id)}</b><br>` +
+                  `<span style="opacity:.65"><a href="/node/${encodeURIComponent(String(c.node_id))}">${escapeHtml(c.hex_id)}</a> · byte 0x${escapeHtml(c.last_byte)} · ${escapeHtml(c.short_name || '')}</span><br>` +
+                  `likely relay for ${escapeHtml(g.name || g.gateway_id)} · ${c.obs} packet${c.obs === 1 ? '' : 's'}`);
         });
     });
     if (nodePos) {
@@ -617,8 +637,6 @@ new Chart(chartIn('reachHourly'), {
     });
     // Reflect the current global preset on the page buttons and route clicks
     // back into the global control.
-    var current = window.MallaRange.get();
-    var preset = DAYS_PRESET[{{ days }}];
     document.querySelectorAll('.node-hero [data-days]').forEach(function (b) {
         b.addEventListener('click', function (e) {
             if (window.MallaRange && DAYS_PRESET[parseInt(b.dataset.days, 10)]) {
