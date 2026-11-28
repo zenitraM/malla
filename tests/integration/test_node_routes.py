@@ -206,3 +206,24 @@ class TestNodeRoutes:
         for value in snr_values:
             decimals = value.removesuffix(" dB").split(".")[1]
             assert len(decimals) <= 2, value
+
+
+def test_node_detail_quick_actions_sit_above_received_gateways(client):
+    """Quick Actions is the first card in the side column, all buttons iconed
+    and left-aligned; Received Gateways follows below it."""
+    response = client.get("/node/1128074276")
+    assert response.status_code == 200
+    html = response.data.decode()
+
+    quick = html.find("Quick Actions")
+    gateways = html.find("Received Gateways")
+    assert quick != -1
+    assert gateways != -1
+    assert quick < gateways
+
+    import re
+
+    section = html[quick:gateways]
+    buttons = re.findall(r'<a href="[^"]*" class="btn btn-outline-[^"]*text-start">(.*?)</a>', section, re.S)
+    assert len(buttons) == 4
+    assert all('<i class="bi bi-' in button for button in buttons)
