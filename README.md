@@ -21,6 +21,8 @@ Check out some instances with running data from community MQTT servers:
 
 • **Node explorer** – Detailed hardware, role, battery and signal info for every node – searchable picker plus online/offline badges.
 
+• **Node reach** – Per-node report of how far its packets get: audience per packet, adaptive quartile thresholds, gateway breakdown with hop depth, likely relays, a reach map and time-of-day trends.
+
 • **Traceroutes** – Historical list view to inspect packet paths across the mesh network.
 
 • **Map view** – Leaflet map with live node locations, RF-link overlays and role colour-coding.
@@ -38,6 +40,7 @@ Check out some instances with running data from community MQTT servers:
 <!-- screenshots:start -->
 ![dashboard](.screenshots/dashboard.jpg)
 ![nodes](.screenshots/nodes.jpg)
+![reach](.screenshots/reach.jpg)
 ![packets](.screenshots/packets.jpg)
 ![chat](.screenshots/chat.jpg)
 ![traceroutes](.screenshots/traceroutes.jpg)
