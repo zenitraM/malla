@@ -4,6 +4,7 @@ Analytics service for Meshtastic Mesh Health Web UI
 
 import logging
 import sqlite3
+import threading
 import time
 from collections import defaultdict
 from datetime import UTC, datetime
@@ -48,6 +49,8 @@ class AnalyticsService:
         tuple[str | None, int | None, int | None], tuple[float, dict[str, Any]]
     ] = {}
     _CACHE_TTL_SEC: int = 60  # one minute cache window
+    _CACHE_LOCK = threading.Lock()
+    _CACHE_REFRESHING: set[tuple[str | None, int | None, int | None]] = set()
 
     @staticmethod
     def get_analytics_data(
@@ -55,14 +58,36 @@ class AnalyticsService:
         from_node: int | None = None,
         hop_count: int | None = None,
     ) -> dict[str, Any]:
-        """Get comprehensive analytics data for the dashboard with simple in-memory caching."""
+        """Get comprehensive analytics data for the dashboard.
+
+        Fresh cache hits return immediately. Expired entries are served
+        stale-while-revalidate: the caller gets the previous payload while a
+        daemon thread recomputes it, so a 30s dashboard auto-refresh never
+        blocks a request for the full multi-second aggregation.
+        """
 
         cache_key = (gateway_id, from_node, hop_count)
         now_ts = time.time()
 
-        # Return cached value if still valid
-        cached = AnalyticsService._CACHE.get(cache_key)
-        if cached and (now_ts - cached[0] < AnalyticsService._CACHE_TTL_SEC):
+        with AnalyticsService._CACHE_LOCK:
+            cached = AnalyticsService._CACHE.get(cache_key)
+            if cached and (now_ts - cached[0] < AnalyticsService._CACHE_TTL_SEC):
+                return cached[1]
+            start_refresh = (
+                cached is not None
+                and cache_key not in AnalyticsService._CACHE_REFRESHING
+            )
+            if start_refresh:
+                AnalyticsService._CACHE_REFRESHING.add(cache_key)
+
+        if cached is not None:
+            if start_refresh:
+                threading.Thread(
+                    target=AnalyticsService._refresh_analytics_cache,
+                    args=(cache_key, gateway_id, from_node, hop_count),
+                    name="malla-analytics-refresh",
+                    daemon=True,
+                ).start()
             return cached[1]
 
         logger.info(
@@ -73,61 +98,94 @@ class AnalyticsService:
         )
 
         try:
-            # Build filters object
-            filters: dict[str, Any] = {}
-            if gateway_id:
-                filters["gateway_id"] = gateway_id
-            if from_node:
-                filters["from_node"] = from_node
-            if hop_count is not None:
-                filters["hop_count"] = hop_count
-
-            twenty_four_hours_ago = now_ts - 24 * 3600
-            seven_days_ago = now_ts - 7 * 24 * 3600
-
-            packet_stats = AnalyticsService._get_packet_statistics(
-                filters, twenty_four_hours_ago
+            result = AnalyticsService._compute_analytics_data(
+                gateway_id, from_node, hop_count, now_ts
             )
-            node_stats = AnalyticsService._get_node_activity_statistics(
-                filters, twenty_four_hours_ago, seven_days_ago
-            )
-            signal_stats = AnalyticsService._get_signal_quality_statistics(
-                filters, twenty_four_hours_ago
-            )
-            temporal_stats = AnalyticsService._get_temporal_patterns(
-                filters, twenty_four_hours_ago
-            )
-            top_nodes = AnalyticsService._get_top_active_nodes(filters, seven_days_ago)
-            packet_types = AnalyticsService._get_packet_type_distribution(
-                filters, twenty_four_hours_ago
-            )
-            gateway_stats = AnalyticsService._get_gateway_distribution(
-                filters, twenty_four_hours_ago
-            )
-            hop_distribution = AnalyticsService._get_hop_distribution(
-                filters, twenty_four_hours_ago
-            )
-
-            result = {
-                "packet_statistics": packet_stats,
-                "node_statistics": node_stats,
-                "signal_quality": signal_stats,
-                "temporal_patterns": temporal_stats,
-                "top_nodes": top_nodes,
-                "packet_types": packet_types,
-                "gateway_distribution": gateway_stats,
-                "hop_distribution": hop_distribution,
-            }
-
-            # Save to cache
-            AnalyticsService._CACHE[cache_key] = (now_ts, result)
-
+            with AnalyticsService._CACHE_LOCK:
+                AnalyticsService._CACHE[cache_key] = (now_ts, result)
             logger.info("Analytics data computed successfully (cached)")
             return result
-
         except Exception as e:
             logger.error(f"Error getting analytics data: {e}")
             raise
+
+    @staticmethod
+    def _refresh_analytics_cache(
+        cache_key: tuple[str | None, int | None, int | None],
+        gateway_id: str | None,
+        from_node: int | None,
+        hop_count: int | None,
+    ) -> None:
+        """Recompute one stale cache entry off the request path."""
+        try:
+            now_ts = time.time()
+            result = AnalyticsService._compute_analytics_data(
+                gateway_id, from_node, hop_count, now_ts
+            )
+            with AnalyticsService._CACHE_LOCK:
+                AnalyticsService._CACHE[cache_key] = (now_ts, result)
+            logger.info("Analytics data refreshed in background")
+        except Exception as e:  # noqa: BLE001 - background must never raise
+            logger.error("Background analytics refresh failed: %s", e)
+        finally:
+            with AnalyticsService._CACHE_LOCK:
+                AnalyticsService._CACHE_REFRESHING.discard(cache_key)
+
+    @staticmethod
+    def _compute_analytics_data(
+        gateway_id: str | None,
+        from_node: int | None,
+        hop_count: int | None,
+        now_ts: float,
+    ) -> dict[str, Any]:
+        """Build the analytics payload (uncached)."""
+        # Build filters object
+        filters: dict[str, Any] = {}
+        if gateway_id:
+            filters["gateway_id"] = gateway_id
+        if from_node:
+            filters["from_node"] = from_node
+        if hop_count is not None:
+            filters["hop_count"] = hop_count
+
+        twenty_four_hours_ago = now_ts - 24 * 3600
+        seven_days_ago = now_ts - 7 * 24 * 3600
+
+        packet_stats = AnalyticsService._get_packet_statistics(
+            filters, twenty_four_hours_ago
+        )
+        node_stats = AnalyticsService._get_node_activity_statistics(
+            filters, twenty_four_hours_ago, seven_days_ago
+        )
+        signal_stats = AnalyticsService._get_signal_quality_statistics(
+            filters, twenty_four_hours_ago
+        )
+        temporal_stats = AnalyticsService._get_temporal_patterns(
+            filters, twenty_four_hours_ago
+        )
+        top_nodes = AnalyticsService._get_top_active_nodes(filters, seven_days_ago)
+        packet_types = AnalyticsService._get_packet_type_distribution(
+            filters, twenty_four_hours_ago
+        )
+        gateway_stats = AnalyticsService._get_gateway_distribution(
+            filters, twenty_four_hours_ago
+        )
+        hop_distribution = AnalyticsService._get_hop_distribution(
+            filters, twenty_four_hours_ago
+        )
+
+        result = {
+            "packet_statistics": packet_stats,
+            "node_statistics": node_stats,
+            "signal_quality": signal_stats,
+            "temporal_patterns": temporal_stats,
+            "top_nodes": top_nodes,
+            "packet_types": packet_types,
+            "gateway_distribution": gateway_stats,
+            "hop_distribution": hop_distribution,
+        }
+
+        return result
 
     @staticmethod
     def _get_packet_statistics(filters: dict, since_timestamp: float) -> dict[str, Any]:
@@ -576,6 +634,8 @@ class AnalyticsService:
 
     # (range_key, tz_offset_minutes) → (timestamp, data)
     _TIMELINE_CACHE: dict[tuple[str, int], tuple[float, dict[str, Any]]] = {}
+    _TIMELINE_LOCK = threading.Lock()
+    _TIMELINE_REFRESHING: set[tuple[str, int]] = set()
 
     @staticmethod
     def get_activity_timeline(
@@ -603,10 +663,55 @@ class AnalyticsService:
 
         cache_key = (range_key, tz_offset_minutes)
         now_ts = time.time()
-        cached = AnalyticsService._TIMELINE_CACHE.get(cache_key)
-        if cached and (now_ts - cached[0] < AnalyticsService._CACHE_TTL_SEC):
+
+        with AnalyticsService._TIMELINE_LOCK:
+            cached = AnalyticsService._TIMELINE_CACHE.get(cache_key)
+            if cached and (now_ts - cached[0] < AnalyticsService._CACHE_TTL_SEC):
+                return cached[1]
+            start_refresh = (
+                cached is not None
+                and cache_key not in AnalyticsService._TIMELINE_REFRESHING
+            )
+            if start_refresh:
+                AnalyticsService._TIMELINE_REFRESHING.add(cache_key)
+
+        if cached is not None:
+            if start_refresh:
+                threading.Thread(
+                    target=AnalyticsService._refresh_timeline_cache,
+                    args=cache_key,
+                    name="malla-timeline-refresh",
+                    daemon=True,
+                ).start()
             return cached[1]
 
+        result = AnalyticsService._compute_activity_timeline(
+            range_key, tz_offset_minutes
+        )
+        with AnalyticsService._TIMELINE_LOCK:
+            AnalyticsService._TIMELINE_CACHE[cache_key] = (now_ts, result)
+        return result
+
+    @staticmethod
+    def _refresh_timeline_cache(range_key: str, tz_offset_minutes: int) -> None:
+        """Recompute one stale timeline entry off the request path."""
+        cache_key = (range_key, tz_offset_minutes)
+        try:
+            result = AnalyticsService._compute_activity_timeline(
+                range_key, tz_offset_minutes
+            )
+            with AnalyticsService._TIMELINE_LOCK:
+                AnalyticsService._TIMELINE_CACHE[cache_key] = (time.time(), result)
+        except Exception as e:  # noqa: BLE001 - background must never raise
+            logger.error("Background timeline refresh failed: %s", e)
+        finally:
+            with AnalyticsService._TIMELINE_LOCK:
+                AnalyticsService._TIMELINE_REFRESHING.discard(cache_key)
+
+    @staticmethod
+    def _compute_activity_timeline(
+        range_key: str, tz_offset_minutes: int
+    ) -> dict[str, Any]:
         if range_key == "24h":
             buckets = AnalyticsService._get_hourly_buckets(tz_offset_minutes)
             granularity = "hour"
@@ -614,14 +719,11 @@ class AnalyticsService:
             buckets = AnalyticsService._get_daily_buckets(range_key, tz_offset_minutes)
             granularity = "day"
 
-        result = {
+        return {
             "range": range_key,
             "granularity": granularity,
             "buckets": buckets,
         }
-
-        AnalyticsService._TIMELINE_CACHE[cache_key] = (now_ts, result)
-        return result
 
     @staticmethod
     def _get_hourly_buckets(tz_offset_minutes: int) -> list[dict[str, Any]]:
