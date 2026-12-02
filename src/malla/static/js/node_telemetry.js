@@ -32,6 +32,10 @@
     return body;
   }
 
+  // Fallback labels for the most common metrics; the backend sends a label per
+  // series (schema-driven catalog), and anything else derives one from the
+  // field name (wind_speed -> "Wind Speed"). The series list itself comes from
+  // the backend, so a sensor the firmware reports charts without a client change.
   const METRIC_LABELS = {
     temperature: "Temperature",
     relative_humidity: "Humidity",
@@ -45,17 +49,59 @@
     air_util_tx: "Air Util TX",
   };
 
-  // One chart per group; only related metrics share a chart.
-  const CHART_GROUPS = [
-    {
-      title: "Environment",
-      metrics: ["temperature", "relative_humidity", "barometric_pressure", "gas_resistance", "iaq", "lux"],
-    },
-    { title: "Power", metrics: ["battery_level", "voltage"] },
-    { title: "Radio", metrics: ["channel_utilization", "air_util_tx"] },
-  ];
+  const labelFor = (metric, series) =>
+    (series && series.label) ||
+    METRIC_LABELS[metric] ||
+    metric.replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase());
 
-  const COLORS = ["#0e7490", "#f59e0b", "#6366f1", "#16a34a", "#dc3545", "#0891b2"];
+  // Chart order for the groups the backend tags series with; groups it sends
+  // that are not listed here are appended after these, in payload order.
+  const GROUP_TITLES = {
+    environment: "Environment",
+    weather: "Weather",
+    air_quality: "Air Quality",
+    soil: "Soil / Water",
+    health: "Health",
+    power: "Power",
+    channel: "Radio",
+    radio: "Radio",
+    system: "System",
+    host: "Host",
+    other: "Other",
+  };
+  const GROUP_ORDER = [
+    "environment",
+    "weather",
+    "air_quality",
+    "soil",
+    "health",
+    "power",
+    "channel",
+    "radio",
+    "system",
+    "host",
+    "other",
+  ];
+  // Groups sharing a chart (device channel/air utilisation and local stats
+  // describe the same radio) merge under one title.
+  const GROUP_ALIAS = { channel: "radio" };
+
+  // Distinct hues first; a group can hold many series (a full weather station
+  // reports a dozen), so the palette repeats only after twelve metrics.
+  const COLORS = [
+    "#0e7490",
+    "#f59e0b",
+    "#6366f1",
+    "#16a34a",
+    "#dc3545",
+    "#0891b2",
+    "#a855f7",
+    "#b45309",
+    "#15803d",
+    "#be185d",
+    "#4d7c0f",
+    "#7c3aed",
+  ];
   const MIN_WINDOW = 86400; // smallest zoom window: one day
   const GAP_LIMIT = 86400; // break the line across gaps longer than 24h
   const OFFLINE_AFTER = 86400; // flag "offline" only after 24h without telemetry
@@ -247,15 +293,27 @@
     render(series) {
       this.fullMin = Infinity;
       this.fullMax = -Infinity;
-      for (const group of CHART_GROUPS) {
-        const metrics = group.metrics.filter((m) => series[m] && series[m].points && series[m].points.length);
-        if (!metrics.length) continue;
-        metrics.forEach((m) => {
-          const pts = series[m].points;
-          this.fullMin = Math.min(this.fullMin, pts[0][0]);
-          this.fullMax = Math.max(this.fullMax, pts[pts.length - 1][0]);
-        });
-        this.charts.push(this.buildChart(group, metrics, series));
+      // Group whatever the backend reported: the series list is schema-driven,
+      // so a node's own sensor set (wind, rain, air quality, one-wire probes,
+      // ...) decides the charts. Unknown groups keep their own chart at the end.
+      const groups = new Map();
+      for (const metric of Object.keys(series)) {
+        const s = series[metric];
+        if (!s || !s.points || !s.points.length) continue;
+        const key = GROUP_ALIAS[s.group] || s.group || "other";
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(metric);
+        this.fullMin = Math.min(this.fullMin, s.points[0][0]);
+        this.fullMax = Math.max(this.fullMax, s.points[s.points.length - 1][0]);
+      }
+      const rank = (key) => {
+        const i = GROUP_ORDER.indexOf(key);
+        return i < 0 ? GROUP_ORDER.length : i;
+      };
+      const ordered = [...groups.keys()].sort((a, b) => rank(a) - rank(b));
+      for (const key of ordered) {
+        const title = GROUP_TITLES[key] || labelFor(key);
+        this.charts.push(this.buildChart({ title, key }, groups.get(key), series));
       }
       if (this.hintEl) this.hintEl.style.display = this.charts.length ? "" : "none";
       if (!this.charts.length) this.showEmpty(true, "No telemetry reported by this node.");
@@ -372,7 +430,7 @@
         datasets.push({
           _metric: metric,
           _band_data: s.band || null,
-          label: (METRIC_LABELS[metric] || metric) + (s.unit ? ` (${s.unit})` : ""),
+          label: labelFor(metric, s) + (s.unit ? ` (${s.unit})` : ""),
           data: s.points.map((p) => ({ x: p[0], y: p[1] })),
           yAxisID: axisId,
           borderColor: color,
@@ -398,7 +456,7 @@
         scales[axisId] = {
           position: idx === 1 ? "right" : "left",
           display: visible,
-          title: { display: visible, text: s.unit || METRIC_LABELS[metric] || metric, color: tc.text },
+          title: { display: visible, text: s.unit || labelFor(metric, s), color: tc.text },
           ticks: { color: tc.tick },
           grid: { drawOnChartArea: idx === 0, color: tc.grid },
         };

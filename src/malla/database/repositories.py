@@ -8,8 +8,9 @@ import json
 import logging
 import sqlite3
 import time
+from collections.abc import Iterator
 from datetime import UTC, datetime
-from typing import Any, Literal
+from typing import Any
 
 from meshtastic import mesh_pb2, telemetry_pb2
 from meshtastic.protobuf import mqtt_pb2
@@ -24,6 +25,7 @@ from ..utils.signal_quality import (
     rssi_valid_sql,
     snr_valid_sql,
 )
+from ..utils.telemetry_fields import field_label, series_meta
 from .connection import get_db_connection, pinned_index_available
 
 logger = logging.getLogger(__name__)
@@ -40,27 +42,32 @@ def _pinned_index_hint(name: str) -> str:
     return f"INDEXED BY {name}" if pinned_index_available(name) else ""
 
 
-# Telemetry metrics charted on the node detail page. Each entry maps a
-# TELEMETRY_APP protobuf sub-message + field to display metadata. Chart grouping
-# and axis assignment are a frontend concern; here each metric is just tagged
-# with a unit and a coarse ``group`` so related metrics can be plotted together.
-# Only fields the node actually reports are returned. Values are read as-is,
-# matching the packet-detail view (no scaling).
-_TELEMETRY_METRICS: tuple[
-    tuple[Literal["environment_metrics", "device_metrics"], str, str, str], ...
-] = (
-    # (sub_message, field, unit, group)
-    ("environment_metrics", "temperature", "°C", "environment"),
-    ("environment_metrics", "relative_humidity", "%", "environment"),
-    ("environment_metrics", "barometric_pressure", "hPa", "pressure"),
-    ("environment_metrics", "gas_resistance", "MΩ", "air_quality"),
-    ("environment_metrics", "iaq", "", "air_quality"),
-    ("environment_metrics", "lux", "lx", "light"),
-    ("device_metrics", "battery_level", "%", "power"),
-    ("device_metrics", "voltage", "V", "power"),
-    ("device_metrics", "channel_utilization", "%", "channel"),
-    ("device_metrics", "air_util_tx", "%", "channel"),
-)
+# Telemetry series shown on the node detail page are discovered from the
+# protobuf schema, not a fixed field list: every variant sub-message a
+# TELEMETRY_APP packet carries (environment, air quality, power, local stats,
+# soil, health, host, ...) contributes one series per field the node actually
+# reports, with its unit and chart group from ``malla.utils.telemetry_fields``.
+
+
+def _telemetry_values(telemetry: Any) -> Iterator[tuple[float, str, str]]:
+    """Yield ``(value, sub_message, field)`` for every reported field.
+
+    A Telemetry packet carries exactly one variant sub-message (the
+    ``payload_variant`` oneof); inside it, every field with presence is a
+    reading. ``ListFields`` returns only fields the sender set, so a
+    zero-valued reading is kept while an absent one is not. Repeated fields
+    (e.g. the deprecated ``one_wire_temperature`` array) contribute one entry
+    per element under the repeated field's name.
+    """
+    for sub_field, sub_value in telemetry.ListFields():
+        if sub_field.name == "time" or sub_field.message_type is None:
+            continue
+        for field, value in sub_value.ListFields():
+            if field.is_repeated:
+                for item in value:
+                    yield float(item), sub_field.name, field.name
+            else:
+                yield float(value), sub_field.name, field.name
 
 # Gaps longer than this (seconds) break the line and the smoothing window, so a
 # node that was offline for a while does not get a trend drawn across the void.
@@ -3702,17 +3709,18 @@ class NodeRepository:
                 continue
 
             ts = row["timestamp"]
-            for sub_message, field, unit, group in _TELEMETRY_METRICS:
-                if not telemetry.HasField(sub_message):
-                    continue
-                metrics = getattr(telemetry, sub_message)
-                if not metrics.HasField(field):
-                    continue
-                entry = series.get(field)
+            for value, sub_message, field in _telemetry_values(telemetry):
+                key, unit, group = series_meta(sub_message, field)
+                entry = series.get(key)
                 if entry is None:
-                    entry = {"unit": unit, "group": group, "points": []}
-                    series[field] = entry
-                entry["points"].append([ts, round(float(getattr(metrics, field)), 3)])
+                    entry = {
+                        "label": field_label(field),
+                        "unit": unit,
+                        "group": group,
+                        "points": [],
+                    }
+                    series[key] = entry
+                entry["points"].append([ts, round(value, 3)])
 
         # True latest telemetry time (before aggregation, whose last bucket
         # centre lags the real last reading) — used for the offline note.

@@ -2,16 +2,20 @@
 
 Covers the real surfaces:
 - ``malla.routes.packet_routes.decode_packet_payload`` (the production
-  decoder; the TELEMETRY_APP branch -> metric dicts, raw units)
-- ``NodeService.get_node_telemetry_history`` series shape via the API route
-  contract exercised in ``tests/integration/test_node_telemetry.py``.
+  decoder; the TELEMETRY_APP branch -> one section per reported variant,
+  raw units)
+- ``malla.database.repositories.NodeRepository.get_node_telemetry_history``
+  (every reported field becomes a series; the API shape is pinned in
+  ``tests/integration/test_node_telemetry.py``)
 """
 
 import pytest
 from meshtastic import mesh_pb2
 from meshtastic.protobuf import telemetry_pb2
 
+from malla.database.repositories import _telemetry_values
 from malla.routes.packet_routes import decode_packet_payload
+from malla.utils.telemetry_fields import telemetry_rows
 
 pytestmark = pytest.mark.unit
 
@@ -34,20 +38,27 @@ def _device_packet(**overrides):
     return packet
 
 
+def _sections(payload):
+    return {s["sub_message"]: s for s in payload["data"]["sections"]}
+
+
+def _rows(section):
+    return {f["field"]: f["text"] for f in section["fields"]}
+
+
 class TestDecodeTelemetryPayload:
     def test_device_metrics_decoded_raw(self):
         payload = decode_packet_payload(_device_packet())
 
         assert payload is not None
-        result = payload["data"]
         assert payload["decoded"] is True
-        assert result["time"] == 1234567890
-        device = result["device_metrics"]
-        assert device["battery_level"] == 85
-        assert device["voltage"] == pytest.approx(4.2, abs=1e-6)
-        assert device["channel_utilization"] == 15.5
-        assert device["air_util_tx"] == 2.3
-        assert device["uptime_seconds"] == 86400
+        assert payload["data"]["time"] == 1234567890
+        rows = _rows(_sections(payload)["device_metrics"])
+        assert rows["battery_level"] == "85 %"
+        assert rows["voltage"] == "4.2 V"
+        assert rows["channel_utilization"] == "15.5 %"
+        assert rows["air_util_tx"] == "2.3 %"
+        assert rows["uptime_seconds"] == "86400 s"
 
     def test_environment_metrics_decoded(self):
         t = telemetry_pb2.Telemetry()
@@ -65,12 +76,12 @@ class TestDecodeTelemetryPayload:
         )
 
         assert payload is not None and payload["decoded"] is True
-        result = payload["data"]
-        env = result["environment_metrics"]
-        assert env["temperature"] == 21.5
-        assert env["relative_humidity"] == 55
-        assert env["barometric_pressure"] == 1013.25
-        assert not result.get("device_metrics")
+        sections = _sections(payload)
+        assert set(sections) == {"environment_metrics"}
+        env = _rows(sections["environment_metrics"])
+        assert env["temperature"] == "21.5 °C"
+        assert env["relative_humidity"] == "55 %"
+        assert env["barometric_pressure"] == "1013 hPa"
 
     def test_payload_variant_oneof_last_wins(self):
         # Telemetry.payload_variant is a oneof: setting environment after
@@ -88,10 +99,9 @@ class TestDecodeTelemetryPayload:
         )
 
         assert payload is not None and payload["decoded"] is True
-        result = payload["data"]
-        assert "environment_metrics" in result
-        assert result["environment_metrics"]["temperature"] == -3
-        assert not result.get("device_metrics")
+        sections = _sections(payload)
+        assert set(sections) == {"environment_metrics"}
+        assert _rows(sections["environment_metrics"])["temperature"] == "-3 °C"
 
     def test_position_app_uses_generic_protobuf_path(self):
         position = mesh_pb2.Position()
@@ -140,14 +150,14 @@ class TestDecodeTelemetryPayload:
         assert decode_packet_payload({"id": 7, "portnum_name": "TELEMETRY_APP"}) is None
 
 
-class TestTelemetryServiceContract:
+class TestTelemetrySeriesContract:
     """The service wraps repository history; the API route shape is pinned in
     tests/integration/test_node_telemetry.py (series/range/start-end). Here we
-    pin the decode->series handoff boundary: metrics land in per-metric series
-    with units, grouped by facet."""
+    pin the decode->series handoff boundary: every reported field lands in a
+    per-metric series with its catalog unit and group."""
 
-    def test_metric_registry_covers_device_fields(self):
-        from malla.database.repositories import _TELEMETRY_METRICS as TELEMETRY_METRICS
+    def test_catalog_covers_weather_and_device_fields(self):
+        from malla.utils.telemetry_fields import FIELD_META
 
         by_key = {
             (sub_message, field): unit
@@ -157,6 +167,20 @@ class TestTelemetryServiceContract:
         assert by_key[("device_metrics", "voltage")] == "V"
         assert by_key[("device_metrics", "channel_utilization")] == "%"
         assert by_key[("environment_metrics", "temperature")] == "°C"
+
+    def test_rows_and_values_skip_absent_fields_but_keep_zero(self):
+        t = telemetry_pb2.Telemetry()
+        t.device_metrics.battery_level = 0
+        t.device_metrics.voltage = 4.1
+
+        assert [f["field"] for f in telemetry_rows(t)[0]["fields"]] == [
+            "battery_level",
+            "voltage",
+        ]
+        assert [(sub, field) for _, sub, field in _telemetry_values(t)] == [
+            ("device_metrics", "battery_level"),
+            ("device_metrics", "voltage"),
+        ]
 
     def test_service_history_envelope(self, tmp_path):
         """Service returns the series envelope via the app's configured DB."""

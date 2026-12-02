@@ -393,37 +393,14 @@
                                     {% endif %}
                                 </table>
                             {% elif payload_info.portnum == 'TELEMETRY_APP' %}
-                                {% if payload_info.data.device_metrics %}
-                                    <h6>Device Metrics:</h6>
+                                {% for section in payload_info.data.sections or [] %}
+                                    <h6>{{ section.title }}:</h6>
                                     <table class="table table-sm">
-                                        {% if payload_info.data.device_metrics.battery_level %}
-                                            <tr><th>Battery:</th><td>{{ payload_info.data.device_metrics.battery_level }}%</td></tr>
-                                        {% endif %}
-                                        {% if payload_info.data.device_metrics.voltage %}
-                                            <tr><th>Voltage:</th><td>{{ "%.2f"|format(payload_info.data.device_metrics.voltage) }} V</td></tr>
-                                        {% endif %}
-                                        {% if payload_info.data.device_metrics.channel_utilization %}
-                                            <tr><th>Channel Usage:</th><td>{{ "%.1f"|format(payload_info.data.device_metrics.channel_utilization) }}%</td></tr>
-                                        {% endif %}
-                                        {% if payload_info.data.device_metrics.air_util_tx %}
-                                            <tr><th>Air Util TX:</th><td>{{ "%.1f"|format(payload_info.data.device_metrics.air_util_tx) }}%</td></tr>
-                                        {% endif %}
+                                        {% for f in section.fields %}
+                                            <tr><th>{{ f.label }}:</th><td>{{ f.text }}</td></tr>
+                                        {% endfor %}
                                     </table>
-                                {% endif %}
-                                {% if payload_info.data.environment_metrics %}
-                                    <h6>Environment Metrics:</h6>
-                                    <table class="table table-sm">
-                                        {% if payload_info.data.environment_metrics.temperature %}
-                                            <tr><th>Temperature:</th><td>{{ "%.1f"|format(payload_info.data.environment_metrics.temperature) }}°C</td></tr>
-                                        {% endif %}
-                                        {% if payload_info.data.environment_metrics.relative_humidity %}
-                                            <tr><th>Humidity:</th><td>{{ "%.1f"|format(payload_info.data.environment_metrics.relative_humidity) }}%</td></tr>
-                                        {% endif %}
-                                        {% if payload_info.data.environment_metrics.barometric_pressure %}
-                                            <tr><th>Pressure:</th><td>{{ "%.1f"|format(payload_info.data.environment_metrics.barometric_pressure) }} hPa</td></tr>
-                                        {% endif %}
-                                    </table>
-                                {% endif %}
+                                {% endfor %}
                             {% elif payload_info.portnum == 'NODE_STATUS_APP' %}
                                 <table class="table table-sm">
                                     {% if payload_info.data.status %}

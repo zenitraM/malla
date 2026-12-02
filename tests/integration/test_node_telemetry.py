@@ -180,3 +180,45 @@ def test_api_empty_for_node_without_telemetry(telemetry_client):
     data = resp.get_json()
     assert data["series"] == {}
     assert data["count"] == 0
+
+
+def test_weather_station_series_reach_the_api(telemetry_client):
+    """Regression for #96: a WS85 reports wind, rain and one-wire probes in the
+    same environment_metrics block as temperature. Every reported field must
+    become its own series, at the values the node sent (no scaling)."""
+    db = os.environ["MALLA_DATABASE_FILE"]
+    t = telemetry_pb2.Telemetry()
+    env = t.environment_metrics
+    env.temperature = 24.2
+    env.voltage = 4.8
+    env.wind_direction = 167
+    env.wind_speed = 2.2055554
+    env.wind_gust = 4.0
+    env.wind_lull = 0.9
+    env.rainfall_1h = 37.2
+    env.rainfall_24h = 456727.0
+    env.one_wire_temperature_ch0 = 21.1
+    _insert_telemetry(db, NODE_ID, 0, t.SerializeToString())
+
+    resp = telemetry_client.get(f"/api/node/{NODE_ID}/telemetry?range=1d")
+    assert resp.status_code == 200
+    series = resp.get_json()["series"]
+
+    # The fixture already seeds other recent packets; this test only cares that
+    # every WS85 field is present alongside them.
+    assert {
+        "wind_speed",
+        "wind_gust",
+        "wind_lull",
+        "wind_direction",
+        "rainfall_1h",
+        "rainfall_24h",
+        "one_wire_temperature_ch0",
+    } <= set(series)
+    assert series["wind_speed"]["unit"] == "m/s"
+    assert series["wind_speed"]["group"] == "weather"
+    assert series["rainfall_1h"]["unit"] == "mm"
+    assert series["one_wire_temperature_ch0"]["unit"] == "°C"
+    # Latest point of the seeded packet carries the sent value (no scaling).
+    assert series["wind_speed"]["points"][-1][1] == pytest.approx(2.206, abs=1e-3)
+    assert series["rainfall_1h"]["points"][-1][1] == pytest.approx(37.2)

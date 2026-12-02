@@ -34,7 +34,6 @@ from ..config import get_config
 from ..database.connection import get_db_connection
 from ..database.packet_repository_optimized import PacketRepositoryOptimized
 from ..database.repositories import (
-    _TELEMETRY_METRICS,
     DashboardRepository,
     NodeRepository,
     PacketRepository,
@@ -51,6 +50,7 @@ from ..utils.node_utils import (
     get_bulk_node_names,
     get_bulk_node_short_names,
 )
+from ..utils.telemetry_fields import FIELD_META
 from ..utils.traceroute_utils import parse_traceroute_payload
 from . import api_routes as _legacy_api
 from .packet_routes import get_packet_details
@@ -97,7 +97,9 @@ PACKET_SORTS = {
 TRACEROUTE_SORTS = {"timestamp": "timestamp", "id": "id"}
 # Server-side grouping modes for the listing endpoints (the ``group_by`` param).
 GROUP_BY_MODES = ("mesh_packet_id",)
-TELEMETRY_METRIC_NAMES = sorted(field for _, field, _, _ in _TELEMETRY_METRICS)
+# The metric filter is validated against the catalog's series keys; any field a
+# packet reports is a valid series name, whether or not it has display metadata.
+TELEMETRY_METRIC_NAMES = sorted({field for _sub, field in FIELD_META})
 STATS_RANGES = ("24h", "7d", "30d", "all")
 
 

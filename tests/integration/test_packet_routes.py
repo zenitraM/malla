@@ -5,6 +5,42 @@ Integration tests for packet routes
 import pytest
 
 
+def _insert_weather_telemetry() -> int:
+    """Seed a WS85 environment packet (#96) and return its packet id."""
+    from meshtastic.protobuf import telemetry_pb2
+
+    from src.malla.database.connection import get_db_connection
+
+    t = telemetry_pb2.Telemetry()
+    env = t.environment_metrics
+    env.temperature = 24.2
+    env.wind_direction = 167
+    env.wind_speed = 2.2055554
+    env.wind_gust = 4.0
+    env.rainfall_1h = 37.2
+    env.one_wire_temperature_ch0 = 21.1
+    raw = t.SerializeToString()
+    conn = get_db_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            INSERT INTO packet_history
+                (timestamp, topic, from_node_id, to_node_id, portnum,
+                 portnum_name, gateway_id, channel_id, mesh_packet_id,
+                 payload_length, raw_payload, processed_successfully)
+            VALUES (?, 'molla/test', 1, 4294967295, 67, 'TELEMETRY_APP',
+                    '!aabbccdd', 'LongFast', 515151, ?, ?, 1)
+            """,
+            (1_700_100_100, len(raw), raw),
+        )
+        packet_id = cursor.lastrowid
+        conn.commit()
+        return packet_id
+    finally:
+        conn.close()
+
+
 class TestPacketRoutes:
     """Test packet-related routes."""
 
@@ -202,3 +238,25 @@ class TestPacketRoutes:
         assert b"TRANSPORT_LORA" in page.data
         assert b"XEdDSA signed" in page.data
         assert b"seaside node" in page.data
+
+    def test_packet_detail_renders_every_weather_sensor(self, client):
+        """Regression for #96: the packet page shows every environment field the
+        node reported, not just temperature."""
+        packet_id = _insert_weather_telemetry()
+
+        page = client.get(f"/packet/{packet_id}")
+        assert page.status_code == 200
+        body = page.data.decode()
+        for expected in (
+            "Environment Metrics",
+            "Temperature:",
+            "24.2 °C",
+            "Wind Speed:",
+            "2.206 m/s",
+            "Wind Gust:",
+            "Rainfall 1h:",
+            "37.2 mm",
+            "One Wire Temperature Ch0:",
+            "21.1 °C",
+        ):
+            assert expected in body

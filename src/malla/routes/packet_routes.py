@@ -8,7 +8,7 @@ from typing import Any
 
 from flask import Blueprint, render_template, request
 from meshtastic import mesh_pb2
-from meshtastic.protobuf import mesh_beacon_pb2
+from meshtastic.protobuf import mesh_beacon_pb2, telemetry_pb2
 
 from ..database.connection import get_db_connection
 
@@ -16,6 +16,7 @@ from ..database.connection import get_db_connection
 from ..database.repositories import LocationRepository, NodeRepository, PacketRepository
 from ..models.traceroute import TraceroutePacket
 from ..utils.node_utils import convert_node_id, get_bulk_node_names
+from ..utils.telemetry_fields import telemetry_rows
 from ..utils.traceroute_graph import build_combined_traceroute_graph
 
 logger = logging.getLogger(__name__)
@@ -674,23 +675,16 @@ def decode_packet_payload(packet: dict[str, Any]) -> dict[str, Any] | None:
                 }
 
             elif packet["portnum_name"] == "TELEMETRY_APP":
-                # Convert Telemetry protobuf to expected format
-                raw_data = decoded_payload
-                data = {"time": raw_data.get("time")}
-
-                if "device_metrics" in raw_data:
-                    data["device_metrics"] = raw_data["device_metrics"]
-
-                if "environment_metrics" in raw_data:
-                    data["environment_metrics"] = raw_data["environment_metrics"]
-
-                if "air_quality_metrics" in raw_data:
-                    data["air_quality_metrics"] = raw_data["air_quality_metrics"]
-
-                if "power_metrics" in raw_data:
-                    data["power_metrics"] = raw_data["power_metrics"]
-
-                payload_info["data"] = data
+                # Every variant and field the packet reports, grouped for the
+                # template. Driven by the protobuf schema so a sensor the
+                # firmware adds is shown without touching the route.
+                telemetry = telemetry_pb2.Telemetry()
+                telemetry.ParseFromString(packet["raw_payload"])
+                payload_info["data"] = {
+                    # ``time`` is a plain proto3 field (no presence): 0 = unset.
+                    "time": telemetry.time or None,
+                    "sections": telemetry_rows(telemetry),
+                }
 
             elif packet["portnum_name"] == "NEIGHBORINFO_APP":
                 # Convert NeighborInfo protobuf to expected format with node name resolution
