@@ -69,6 +69,7 @@ def _telemetry_values(telemetry: Any) -> Iterator[tuple[float, str, str]]:
             else:
                 yield float(value), sub_field.name, field.name
 
+
 # Gaps longer than this (seconds) break the line and the smoothing window, so a
 # node that was offline for a while does not get a trend drawn across the void.
 # Matches GAP_LIMIT in node_telemetry.js.

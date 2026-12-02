@@ -83,6 +83,68 @@ class TestDecodeTelemetryPayload:
         assert env["relative_humidity"] == "55 %"
         assert env["barometric_pressure"] == "1013 hPa"
 
+    def test_weather_station_reports_every_sensor(self):
+        """Regression for #96: a WS85 reports wind/rain alongside temperature
+        and the packet page must show them all, not just temperature."""
+        t = telemetry_pb2.Telemetry()
+        env = t.environment_metrics
+        env.temperature = 24.2
+        env.voltage = 4.8
+        env.wind_direction = 167
+        env.wind_speed = 2.2055554
+        env.wind_gust = 4.0
+        env.wind_lull = 0.9
+        env.rainfall_1h = 37.2
+        env.rainfall_24h = 456727.0
+        env.one_wire_temperature_ch0 = 21.1
+        env.one_wire_temperature_ch1 = 19.4
+        raw = t.SerializeToString()
+
+        rows = _rows(
+            _sections(
+                decode_packet_payload(
+                    {
+                        "id": 8,
+                        "portnum_name": "TELEMETRY_APP",
+                        "payload_length": len(raw),
+                        "raw_payload": raw,
+                    }
+                )
+            )["environment_metrics"]
+        )
+
+        assert rows["temperature"] == "24.2 °C"
+        assert rows["voltage"] == "4.8 V"
+        assert rows["wind_direction"] == "167 °"
+        assert rows["wind_speed"] == "2.206 m/s"
+        assert rows["wind_gust"] == "4 m/s"
+        assert rows["wind_lull"] == "0.9 m/s"
+        assert rows["rainfall_1h"] == "37.2 mm"
+        assert rows["rainfall_24h"] == "456727 mm"
+        assert rows["one_wire_temperature_ch0"] == "21.1 °C"
+        assert rows["one_wire_temperature_ch1"] == "19.4 °C"
+
+    def test_unmapped_variant_and_field_still_render(self):
+        # Air quality is a different variant; an unknown future field must not
+        # be dropped just because it has no display metadata yet.
+        t = telemetry_pb2.Telemetry()
+        t.air_quality_metrics.co2 = 812
+        t.air_quality_metrics.pm25_environmental = 4
+        payload = decode_packet_payload(
+            {
+                "id": 9,
+                "portnum_name": "TELEMETRY_APP",
+                "payload_length": len(t.SerializeToString()),
+                "raw_payload": t.SerializeToString(),
+            }
+        )
+
+        sections = _sections(payload)
+        assert set(sections) == {"air_quality_metrics"}
+        rows = _rows(sections["air_quality_metrics"])
+        assert rows["co2"] == "812 ppm"
+        assert rows["pm25_environmental"] == "4 µg/m³"
+
     def test_payload_variant_oneof_last_wins(self):
         # Telemetry.payload_variant is a oneof: setting environment after
         # device replaces it (proto oneof semantics), it does not merge.
@@ -159,14 +221,35 @@ class TestTelemetrySeriesContract:
     def test_catalog_covers_weather_and_device_fields(self):
         from malla.utils.telemetry_fields import FIELD_META
 
-        by_key = {
-            (sub_message, field): unit
-            for sub_message, field, unit, _group in TELEMETRY_METRICS
-        }
-        assert by_key[("device_metrics", "battery_level")] == "%"
-        assert by_key[("device_metrics", "voltage")] == "V"
-        assert by_key[("device_metrics", "channel_utilization")] == "%"
-        assert by_key[("environment_metrics", "temperature")] == "°C"
+        assert FIELD_META[("device_metrics", "battery_level")] == ("%", "power")
+        assert FIELD_META[("device_metrics", "voltage")] == ("V", "power")
+        assert FIELD_META[("device_metrics", "channel_utilization")] == ("%", "channel")
+        assert FIELD_META[("environment_metrics", "temperature")] == (
+            "°C",
+            "environment",
+        )
+        assert FIELD_META[("environment_metrics", "wind_speed")] == ("m/s", "weather")
+        assert FIELD_META[("environment_metrics", "rainfall_1h")] == ("mm", "weather")
+        assert FIELD_META[("air_quality_metrics", "co2")] == ("ppm", "air_quality")
+        assert FIELD_META[("power_metrics", "ch1_current")] == ("mA", "power")
+
+    def test_series_values_cover_every_reported_field(self):
+        """The repository's extraction is schema-driven: a WS85 packet yields
+        one series per reading, including ones with no catalog entry."""
+        t = telemetry_pb2.Telemetry()
+        env = t.environment_metrics
+        env.temperature = 24.2
+        env.wind_speed = 2.2055554
+        env.rainfall_1h = 37.2
+        env.one_wire_temperature_ch0 = 21.1
+
+        got = {(sub, field): value for value, sub, field in _telemetry_values(t)}
+        assert got[("environment_metrics", "temperature")] == pytest.approx(24.2)
+        assert got[("environment_metrics", "wind_speed")] == pytest.approx(2.2055554)
+        assert got[("environment_metrics", "rainfall_1h")] == pytest.approx(37.2)
+        assert got[
+            ("environment_metrics", "one_wire_temperature_ch0")
+        ] == pytest.approx(21.1)
 
     def test_rows_and_values_skip_absent_fields_but_keep_zero(self):
         t = telemetry_pb2.Telemetry()
