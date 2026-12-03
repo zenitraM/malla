@@ -6,6 +6,7 @@ This module provides data access layer with business logic for different entitie
 
 import json
 import logging
+import math
 import sqlite3
 import time
 from collections.abc import Iterator
@@ -50,24 +51,31 @@ def _pinned_index_hint(name: str) -> str:
 
 
 def _telemetry_values(telemetry: Any) -> Iterator[tuple[float, str, str]]:
-    """Yield ``(value, sub_message, field)`` for every reported field.
+    """Yield ``(value, sub_message, field)`` for every numeric reported field.
 
     A Telemetry packet carries exactly one variant sub-message (the
     ``payload_variant`` oneof); inside it, every field with presence is a
     reading. ``ListFields`` returns only fields the sender set, so a
-    zero-valued reading is kept while an absent one is not. Repeated fields
-    (e.g. the deprecated ``one_wire_temperature`` array) contribute one entry
-    per element under the repeated field's name.
+    zero-valued reading is kept while an absent one is not. Non-numeric fields
+    (e.g. ``host_metrics.user_string``) and non-finite floats (NaN/inf) are
+    skipped. Repeated fields (e.g. the deprecated ``one_wire_temperature``
+    array) are indexed per element (``field_0``, ``field_1``, ...) so readings
+    at the same timestamp stay separate series.
     """
     for sub_field, sub_value in telemetry.ListFields():
         if sub_field.name == "time" or sub_field.message_type is None:
             continue
         for field, value in sub_value.ListFields():
             if field.is_repeated:
-                for item in value:
-                    yield float(item), sub_field.name, field.name
-            else:
-                yield float(value), sub_field.name, field.name
+                for idx, item in enumerate(value):
+                    if isinstance(item, (int, float)) and not isinstance(item, bool):
+                        num = float(item)
+                        if math.isfinite(num):
+                            yield num, sub_field.name, f"{field.name}_{idx}"
+            elif isinstance(value, (int, float)) and not isinstance(value, bool):
+                num = float(value)
+                if math.isfinite(num):
+                    yield num, sub_field.name, field.name
 
 
 # Gaps longer than this (seconds) break the line and the smoothing window, so a
@@ -3715,7 +3723,7 @@ class NodeRepository:
                 entry = series.get(key)
                 if entry is None:
                     entry = {
-                        "label": field_label(field),
+                        "label": field_label(key),
                         "unit": unit,
                         "group": group,
                         "points": [],

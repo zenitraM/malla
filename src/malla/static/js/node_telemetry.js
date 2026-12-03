@@ -52,7 +52,7 @@
   const labelFor = (metric, series) =>
     (series && series.label) ||
     METRIC_LABELS[metric] ||
-    metric.replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase());
+    metric.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
 
   // Chart order for the groups the backend tags series with; groups it sends
   // that are not listed here are appended after these, in payload order.
@@ -76,7 +76,6 @@
     "soil",
     "health",
     "power",
-    "channel",
     "radio",
     "system",
     "host",
@@ -749,25 +748,28 @@
     }
 
     // When the zero-baseline toggle is on, pin each axis to its natural full
-    // scale: percentages 0–100, cell voltage 0–4.6 V, anything else 0–auto.
-    // When off, clear the fixed bounds so the axis auto-fits the data again.
+    // scale: percentages 0–100, cell voltage 0–4.6 V (suggestedMax so higher
+    // rails like 5 V USB or 12 V solar expand instead of clipping), anything
+    // else 0–auto. When off, clear bounds so the axis auto-fits again.
     applyZeroScale(scale, unit) {
       if (!this.zeroBase) {
         scale.min = undefined;
         scale.max = undefined;
+        scale.suggestedMax = undefined;
         scale.beginAtZero = false;
         return;
       }
       scale.beginAtZero = true;
+      scale.min = 0;
       if (unit === "%") {
-        scale.min = 0;
         scale.max = 100;
+        scale.suggestedMax = undefined;
       } else if (unit === "V") {
-        scale.min = 0;
-        scale.max = 4.6;
-      } else {
-        scale.min = 0;
         scale.max = undefined;
+        scale.suggestedMax = 4.6;
+      } else {
+        scale.max = undefined;
+        scale.suggestedMax = undefined;
       }
     }
 

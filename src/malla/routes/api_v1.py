@@ -50,7 +50,7 @@ from ..utils.node_utils import (
     get_bulk_node_names,
     get_bulk_node_short_names,
 )
-from ..utils.telemetry_fields import FIELD_META
+from ..utils.telemetry_fields import catalog_series_keys
 from ..utils.traceroute_utils import parse_traceroute_payload
 from . import api_routes as _legacy_api
 from .packet_routes import get_packet_details
@@ -97,9 +97,9 @@ PACKET_SORTS = {
 TRACEROUTE_SORTS = {"timestamp": "timestamp", "id": "id"}
 # Server-side grouping modes for the listing endpoints (the ``group_by`` param).
 GROUP_BY_MODES = ("mesh_packet_id",)
-# The metric filter is validated against the catalog's series keys; any field a
-# packet reports is a valid series name, whether or not it has display metadata.
-TELEMETRY_METRIC_NAMES = sorted({field for _sub, field in FIELD_META})
+# Known numeric telemetry series keys from the catalog. Unknown-to-catalog
+# series that a node actually reported are also accepted by the metric filter.
+TELEMETRY_METRIC_NAMES = catalog_series_keys()
 STATS_RANGES = ("24h", "7d", "30d", "all")
 
 
@@ -1311,7 +1311,8 @@ def node_telemetry(node_id: str) -> Response:
     requested_metrics: list[str] | None = None
     if metric_param:
         requested_metrics = [m.strip() for m in metric_param.split(",") if m.strip()]
-        unknown = [m for m in requested_metrics if m not in TELEMETRY_METRIC_NAMES]
+        allowed = set(TELEMETRY_METRIC_NAMES) | set(series)
+        unknown = [m for m in requested_metrics if m not in allowed]
         if unknown:
             raise APIError(
                 "invalid_metric",

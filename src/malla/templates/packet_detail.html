@@ -393,14 +393,18 @@
                                     {% endif %}
                                 </table>
                             {% elif payload_info.portnum == 'TELEMETRY_APP' %}
-                                {% for section in payload_info.data.sections or [] %}
-                                    <h6>{{ section.title }}:</h6>
-                                    <table class="table table-sm">
-                                        {% for f in section.fields %}
-                                            <tr><th>{{ f.label }}:</th><td>{{ f.text }}</td></tr>
-                                        {% endfor %}
-                                    </table>
-                                {% endfor %}
+                                {% if payload_info.data.sections %}
+                                    {% for section in payload_info.data.sections %}
+                                        <h6>{{ section.title }}:</h6>
+                                        <table class="table table-sm">
+                                            {% for f in section.fields %}
+                                                <tr><th>{{ f.label }}:</th><td>{{ f.text }}</td></tr>
+                                            {% endfor %}
+                                        </table>
+                                    {% endfor %}
+                                {% else %}
+                                    <p class="text-muted mb-0">No telemetry metrics reported</p>
+                                {% endif %}
                             {% elif payload_info.portnum == 'NODE_STATUS_APP' %}
                                 <table class="table table-sm">
                                     {% if payload_info.data.status %}

@@ -14,6 +14,8 @@ would drop it.
 
 from __future__ import annotations
 
+import math
+import re
 from typing import Any
 
 # (sub_message, field) -> (unit, chart group)
@@ -62,12 +64,13 @@ _add(
 
 # Voltage/current measured by the environment board; superseded by
 # power_metrics in Meshtastic 3.x but still reported by 2.x firmware.
+# Current is reported in mA by INA219/260/226 sensors, matching power_metrics.
 _add(
     "environment_metrics",
     "power",
     {
         "voltage": "V",
-        "current": "A",
+        "current": "mA",
     },
 )
 
@@ -84,7 +87,10 @@ _add(
 _add(
     "environment_metrics",
     "environment",
-    {f"one_wire_temperature_ch{i}": "°C" for i in range(8)},
+    {
+        "one_wire_temperature": "°C",
+        **{f"one_wire_temperature_ch{i}": "°C" for i in range(8)},
+    },
 )
 _add(
     "environment_metrics",
@@ -109,7 +115,7 @@ _add(
 )
 _add(
     "device_metrics",
-    "channel",
+    "radio",
     {"channel_utilization": "%", "air_util_tx": "%"},
 )
 _add("device_metrics", "system", {"uptime_seconds": "s"})
@@ -196,7 +202,6 @@ _add(
         "channel_utilization": "%",
         "air_util_tx": "%",
         "noise_floor": "dBm",
-        "uptime_seconds": "s",
         "heap_total_bytes": "B",
         "heap_free_bytes": "B",
         "num_packets_tx": "",
@@ -210,6 +215,8 @@ _add(
         "num_total_nodes": "",
     },
 )
+# Same device uptime counter as device_metrics.uptime_seconds.
+_add("local_stats", "system", {"uptime_seconds": "s"})
 
 _add(
     "traffic_management_stats",
@@ -226,6 +233,8 @@ _add(
 )
 
 # Host / gateway process metrics (the "Host metrics" payload preview).
+# ``user_string`` is text-only: telemetry_rows renders it directly, while
+# FIELD_META covers numeric chartable series.
 _add(
     "host_metrics",
     "host",
@@ -238,7 +247,6 @@ _add(
         "load1": "",
         "load5": "",
         "load15": "",
-        "user_string": "",
     },
 )
 
@@ -274,13 +282,21 @@ def telemetry_rows(telemetry: Any) -> list[dict[str, Any]]:
         fields: list[dict[str, Any]] = []
         for field, value in sub_value.ListFields():
             unit = FIELD_META.get((sub_field.name, field.name), ("", ""))[0]
-            values = list(value) if field.is_repeated else [value]
-            for item in values:
+            if field.is_repeated:
+                for idx, item in enumerate(value):
+                    fields.append(
+                        {
+                            "field": f"{field.name}_{idx}",
+                            "label": f"{field_label(field.name)} #{idx}",
+                            "text": _format_value(item, unit),
+                        }
+                    )
+            else:
                 fields.append(
                     {
                         "field": field.name,
                         "label": field_label(field.name),
-                        "text": _format_value(item, unit),
+                        "text": _format_value(value, unit),
                     }
                 )
         if fields:
@@ -300,13 +316,26 @@ def telemetry_rows(telemetry: Any) -> list[dict[str, Any]]:
 
 
 def _format_value(value: Any, unit: str) -> str:
-    """Compact display text: ints verbatim, floats to 4 significant digits."""
+    """Compact display text: ints verbatim, floats without noise or clipping."""
+    if isinstance(value, bool):
+        return str(value)
     if isinstance(value, str):
         return value
-    if float(value).is_integer() and abs(value) < 1e6:
-        text = str(int(value))
+    if isinstance(value, bytes):
+        return value.hex()
+    if isinstance(value, int):
+        text = str(value)
+    elif isinstance(value, float):
+        if not math.isfinite(value):
+            text = str(value)
+        elif value.is_integer() and abs(value) < 1e9:
+            text = str(int(value))
+        elif abs(value) >= 100:
+            text = f"{value:.2f}".rstrip("0").rstrip(".")
+        else:
+            text = f"{value:.4g}"
     else:
-        text = f"{value:.4g}"
+        return str(value)
     return f"{text} {unit}" if unit else text
 
 
@@ -326,6 +355,7 @@ _LABEL_OVERRIDES: dict[str, str] = {
     "pm_nox_idx": "PM NOx Index",
     "pm_status_flags": "PM Status Flags",
     "heart_bpm": "Heart Rate",
+    "health_temperature": "Body Temperature",
     "soil_ph": "Soil pH",
     "ph": "pH",
 }
@@ -354,13 +384,39 @@ def field_label(field: str) -> str:
     return " ".join(_ACRONYMS.get(w, w[:1].upper() + w[1:]) for w in words)
 
 
+# Fields that share a protobuf name across variants but measure different
+# physical quantities on the same node. The primary variant keeps its bare
+# field name for backwards compatibility; secondary variants are qualified so
+# their time series never interleave across packets.
+_SERIES_KEY_OVERRIDES: dict[tuple[str, str], str] = {
+    ("environment_metrics", "voltage"): "environment_voltage",
+    ("health_metrics", "temperature"): "health_temperature",
+    ("host_metrics", "uptime_seconds"): "host_uptime_seconds",
+}
+
+_INDEXED_RE = re.compile(r"^(.+)_\d+$")
+
+
 def series_meta(sub_message: str, field: str) -> tuple[str, str, str]:
     """``(series_key, unit, group)`` for one protobuf field.
 
-    The series key is the field name; it is unique across sub-messages because
-    a Telemetry packet carries exactly one variant (the ``payload_variant``
-    oneof), so ``environment_metrics.voltage`` and ``device_metrics.voltage``
-    never coexist in one packet.
+    Most fields use their bare protobuf name as the series key; fields that
+    collide across variants for distinct physical measurements (e.g.
+    ``environment_metrics.voltage`` vs ``device_metrics.voltage``) are
+    qualified via ``_SERIES_KEY_OVERRIDES`` so a node reporting both keeps
+    separate series. Indexed repeated fields (``one_wire_temperature_0``)
+    inherit their base field's unit and group.
     """
-    unit, group = FIELD_META.get((sub_message, field), ("", "other"))
-    return field, unit, group
+    key = _SERIES_KEY_OVERRIDES.get((sub_message, field), field)
+    meta = FIELD_META.get((sub_message, field))
+    if meta is None:
+        match = _INDEXED_RE.match(field)
+        if match:
+            meta = FIELD_META.get((sub_message, match.group(1)))
+    unit, group = meta if meta is not None else ("", "other")
+    return key, unit, group
+
+
+def catalog_series_keys() -> list[str]:
+    """Sorted list of all canonical numeric telemetry series keys."""
+    return sorted({series_meta(sub, field)[0] for sub, field in FIELD_META})

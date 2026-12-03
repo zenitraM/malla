@@ -675,16 +675,32 @@ def decode_packet_payload(packet: dict[str, Any]) -> dict[str, Any] | None:
                 }
 
             elif packet["portnum_name"] == "TELEMETRY_APP":
-                # Every variant and field the packet reports, grouped for the
-                # template. Driven by the protobuf schema so a sensor the
-                # firmware adds is shown without touching the route.
+                # Every variant and field the packet reports, both as raw
+                # variant dicts (for /api/v1/packets/<id> and JSON inspection)
+                # and as formatted sections for packet_detail.html. Driven by
+                # the protobuf schema so a sensor the firmware adds is shown
+                # without touching the route.
                 telemetry = telemetry_pb2.Telemetry()
                 telemetry.ParseFromString(packet["raw_payload"])
-                payload_info["data"] = {
+                data: dict[str, Any] = {
                     # ``time`` is a plain proto3 field (no presence): 0 = unset.
                     "time": telemetry.time or None,
                     "sections": telemetry_rows(telemetry),
                 }
+                for sub_field, sub_value in telemetry.ListFields():
+                    if sub_field.name == "time" or sub_field.message_type is None:
+                        continue
+                    data[sub_field.name] = {
+                        field.name: (
+                            list(value)
+                            if field.is_repeated
+                            else value.hex()
+                            if isinstance(value, bytes)
+                            else value
+                        )
+                        for field, value in sub_value.ListFields()
+                    }
+                payload_info["data"] = data
 
             elif packet["portnum_name"] == "NEIGHBORINFO_APP":
                 # Convert NeighborInfo protobuf to expected format with node name resolution

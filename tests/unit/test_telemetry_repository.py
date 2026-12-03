@@ -53,6 +53,10 @@ class TestDecodeTelemetryPayload:
         assert payload is not None
         assert payload["decoded"] is True
         assert payload["data"]["time"] == 1234567890
+        assert payload["data"]["device_metrics"]["battery_level"] == 85
+        assert payload["data"]["device_metrics"]["voltage"] == pytest.approx(
+            4.2, abs=1e-6
+        )
         rows = _rows(_sections(payload)["device_metrics"])
         assert rows["battery_level"] == "85 %"
         assert rows["voltage"] == "4.2 V"
@@ -81,7 +85,9 @@ class TestDecodeTelemetryPayload:
         env = _rows(sections["environment_metrics"])
         assert env["temperature"] == "21.5 °C"
         assert env["relative_humidity"] == "55 %"
-        assert env["barometric_pressure"] == "1013 hPa"
+        assert env["barometric_pressure"] == "1013.25 hPa"
+        assert payload["data"]["environment_metrics"]["barometric_pressure"] == 1013.25
+        assert "device_metrics" not in payload["data"]
 
     def test_weather_station_reports_every_sensor(self):
         """Regression for #96: a WS85 reports wind/rain alongside temperature
@@ -124,9 +130,16 @@ class TestDecodeTelemetryPayload:
         assert rows["one_wire_temperature_ch0"] == "21.1 °C"
         assert rows["one_wire_temperature_ch1"] == "19.4 °C"
 
-    def test_unmapped_variant_and_field_still_render(self):
-        # Air quality is a different variant; an unknown future field must not
-        # be dropped just because it has no display metadata yet.
+    def test_unmapped_variant_and_field_still_render(self, monkeypatch):
+        # An unknown variant or field with no catalog/title entry must still
+        # render using name-derived labels and unit-less values.
+        from malla.utils import telemetry_fields
+
+        monkeypatch.delitem(telemetry_fields.VARIANT_TITLES, "air_quality_metrics")
+        monkeypatch.delitem(
+            telemetry_fields.FIELD_META, ("air_quality_metrics", "pm25_environmental")
+        )
+
         t = telemetry_pb2.Telemetry()
         t.air_quality_metrics.co2 = 812
         t.air_quality_metrics.pm25_environmental = 4
@@ -141,9 +154,41 @@ class TestDecodeTelemetryPayload:
 
         sections = _sections(payload)
         assert set(sections) == {"air_quality_metrics"}
+        assert sections["air_quality_metrics"]["title"] == "Air Quality Metrics"
         rows = _rows(sections["air_quality_metrics"])
         assert rows["co2"] == "812 ppm"
-        assert rows["pm25_environmental"] == "4 µg/m³"
+        assert rows["pm25_environmental"] == "4"
+
+    def test_host_metrics_string_and_large_integers_format_cleanly(self):
+        t = telemetry_pb2.Telemetry()
+        t.host_metrics.uptime_seconds = 1_500_000
+        t.host_metrics.freemem_bytes = 2_147_483_648
+        t.host_metrics.user_string = "gateway-north"
+        raw = t.SerializeToString()
+
+        payload = decode_packet_payload(
+            {
+                "id": 10,
+                "portnum_name": "TELEMETRY_APP",
+                "payload_length": len(raw),
+                "raw_payload": raw,
+            }
+        )
+        assert payload is not None and payload["decoded"] is True
+        rows = _rows(_sections(payload)["host_metrics"])
+        assert rows["uptime_seconds"] == "1500000 s"
+        assert rows["freemem_bytes"] == "2147483648 B"
+        assert rows["user_string"] == "gateway-north"
+
+    def test_repeated_one_wire_temperature_renders_indexed_rows(self):
+        t = telemetry_pb2.Telemetry()
+        t.environment_metrics.one_wire_temperature.extend([21.1, 22.5])
+
+        section = telemetry_rows(t)[0]
+        assert [(f["field"], f["label"], f["text"]) for f in section["fields"]] == [
+            ("one_wire_temperature_0", "One Wire Temperature #0", "21.1 °C"),
+            ("one_wire_temperature_1", "One Wire Temperature #1", "22.5 °C"),
+        ]
 
     def test_payload_variant_oneof_last_wins(self):
         # Telemetry.payload_variant is a oneof: setting environment after
@@ -219,12 +264,17 @@ class TestTelemetrySeriesContract:
     per-metric series with its catalog unit and group."""
 
     def test_catalog_covers_weather_and_device_fields(self):
-        from malla.utils.telemetry_fields import FIELD_META
+        from malla.utils.telemetry_fields import FIELD_META, catalog_series_keys
 
         assert FIELD_META[("device_metrics", "battery_level")] == ("%", "power")
         assert FIELD_META[("device_metrics", "voltage")] == ("V", "power")
-        assert FIELD_META[("device_metrics", "channel_utilization")] == ("%", "channel")
+        assert FIELD_META[("device_metrics", "channel_utilization")] == ("%", "radio")
         assert FIELD_META[("environment_metrics", "temperature")] == (
+            "°C",
+            "environment",
+        )
+        assert FIELD_META[("environment_metrics", "current")] == ("mA", "power")
+        assert FIELD_META[("environment_metrics", "one_wire_temperature")] == (
             "°C",
             "environment",
         )
@@ -232,6 +282,73 @@ class TestTelemetrySeriesContract:
         assert FIELD_META[("environment_metrics", "rainfall_1h")] == ("mm", "weather")
         assert FIELD_META[("air_quality_metrics", "co2")] == ("ppm", "air_quality")
         assert FIELD_META[("power_metrics", "ch1_current")] == ("mA", "power")
+        # Text-only host_metrics.user_string is not a numeric series key.
+        assert "user_string" not in catalog_series_keys()
+
+    def test_colliding_variant_fields_keep_distinct_keys_or_consistent_groups(self):
+        from malla.utils.telemetry_fields import series_meta
+
+        assert series_meta("device_metrics", "voltage") == ("voltage", "V", "power")
+        assert series_meta("environment_metrics", "voltage") == (
+            "environment_voltage",
+            "V",
+            "power",
+        )
+        assert series_meta("environment_metrics", "temperature") == (
+            "temperature",
+            "°C",
+            "environment",
+        )
+        assert series_meta("health_metrics", "temperature") == (
+            "health_temperature",
+            "°C",
+            "health",
+        )
+        assert series_meta("device_metrics", "uptime_seconds") == (
+            "uptime_seconds",
+            "s",
+            "system",
+        )
+        assert series_meta("local_stats", "uptime_seconds") == (
+            "uptime_seconds",
+            "s",
+            "system",
+        )
+        assert series_meta("host_metrics", "uptime_seconds") == (
+            "host_uptime_seconds",
+            "s",
+            "host",
+        )
+        assert series_meta("device_metrics", "channel_utilization") == series_meta(
+            "local_stats", "channel_utilization"
+        )
+        assert series_meta("environment_metrics", "one_wire_temperature_0") == (
+            "one_wire_temperature_0",
+            "°C",
+            "environment",
+        )
+
+    def test_values_skip_non_numeric_and_non_finite_and_index_repeated(self):
+        host = telemetry_pb2.Telemetry()
+        host.host_metrics.uptime_seconds = 120
+        host.host_metrics.user_string = "linux-gw"
+        assert [(sub, field) for _, sub, field in _telemetry_values(host)] == [
+            ("host_metrics", "uptime_seconds"),
+        ]
+
+        env = telemetry_pb2.Telemetry()
+        env.environment_metrics.temperature = float("nan")
+        env.environment_metrics.relative_humidity = 50.0
+        env.environment_metrics.one_wire_temperature.extend([21.1, 22.5])
+        got = {(sub, field): val for val, sub, field in _telemetry_values(env)}
+        assert ("environment_metrics", "temperature") not in got
+        assert got[("environment_metrics", "relative_humidity")] == pytest.approx(50.0)
+        assert got[("environment_metrics", "one_wire_temperature_0")] == pytest.approx(
+            21.1
+        )
+        assert got[("environment_metrics", "one_wire_temperature_1")] == pytest.approx(
+            22.5
+        )
 
     def test_series_values_cover_every_reported_field(self):
         """The repository's extraction is schema-driven: a WS85 packet yields

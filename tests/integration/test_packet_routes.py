@@ -36,6 +36,7 @@ def _insert_weather_telemetry() -> int:
         )
         packet_id = cursor.lastrowid
         conn.commit()
+        assert packet_id is not None
         return packet_id
     finally:
         conn.close()
@@ -260,3 +261,13 @@ class TestPacketRoutes:
             "21.1 °C",
         ):
             assert expected in body
+
+        # The v1 JSON detail endpoint keeps raw numeric fields alongside sections.
+        api_resp = client.get(f"/api/v1/packets/{packet_id}")
+        assert api_resp.status_code == 200
+        payload_data = api_resp.get_json()["data"]["payload_info"]["data"]
+        assert payload_data["environment_metrics"]["wind_speed"] == pytest.approx(
+            2.2055554, abs=1e-5
+        )
+        assert payload_data["environment_metrics"]["rainfall_1h"] == pytest.approx(37.2)
+        assert payload_data["sections"][0]["sub_message"] == "environment_metrics"

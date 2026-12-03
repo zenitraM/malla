@@ -214,11 +214,69 @@ def test_weather_station_series_reach_the_api(telemetry_client):
         "rainfall_1h",
         "rainfall_24h",
         "one_wire_temperature_ch0",
+        "environment_voltage",
     } <= set(series)
     assert series["wind_speed"]["unit"] == "m/s"
     assert series["wind_speed"]["group"] == "weather"
     assert series["rainfall_1h"]["unit"] == "mm"
     assert series["one_wire_temperature_ch0"]["unit"] == "°C"
+    # Environment voltage stays distinct from the node's device battery voltage.
+    assert series["environment_voltage"]["label"] == "Environment Voltage"
+    assert series["environment_voltage"]["points"][-1][1] == pytest.approx(4.8)
+    assert all(p[1] == pytest.approx(4.1) for p in series["voltage"]["points"])
     # Latest point of the seeded packet carries the sent value (no scaling).
     assert series["wind_speed"]["points"][-1][1] == pytest.approx(2.206, abs=1e-3)
     assert series["rainfall_1h"]["points"][-1][1] == pytest.approx(37.2)
+
+
+def test_v1_telemetry_handles_host_user_string_and_indexed_metric_filter(
+    telemetry_client,
+):
+    """HostMetrics.user_string must not crash telemetry history, host uptime
+    must not mix with device uptime, and the v1 metric filter accepts indexed
+    series reported by the node."""
+    db = os.environ["MALLA_DATABASE_FILE"]
+    conn = sqlite3.connect(db)
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO node_info (node_id, hex_id, long_name, short_name)
+        VALUES (?, ?, 'Telemetry Test Node', 'TTN')
+        """,
+        (NODE_ID, f"!{NODE_ID:08x}"),
+    )
+    conn.commit()
+    conn.close()
+
+    host = telemetry_pb2.Telemetry()
+    host.host_metrics.uptime_seconds = 90000
+    host.host_metrics.freemem_bytes = 2_147_483_648
+    host.host_metrics.user_string = "gateway-alpha"
+    _insert_telemetry(db, NODE_ID, 60, host.SerializeToString())
+
+    dev = telemetry_pb2.Telemetry()
+    dev.device_metrics.uptime_seconds = 3600
+    _insert_telemetry(db, NODE_ID, 30, dev.SerializeToString())
+
+    env = telemetry_pb2.Telemetry()
+    env.environment_metrics.one_wire_temperature.extend([21.1, 22.5])
+    _insert_telemetry(db, NODE_ID, 10, env.SerializeToString())
+
+    resp = telemetry_client.get(f"/api/v1/nodes/{NODE_ID}/telemetry?range=1d")
+    assert resp.status_code == 200
+    series = resp.get_json()["data"]["series"]
+    assert "user_string" not in series
+    assert series["host_uptime_seconds"]["group"] == "host"
+    assert series["host_uptime_seconds"]["points"][-1][1] == 90000
+    assert series["uptime_seconds"]["group"] == "system"
+    assert series["uptime_seconds"]["points"][-1][1] == 3600
+    assert series["one_wire_temperature_0"]["unit"] == "°C"
+    assert series["one_wire_temperature_1"]["points"][-1][1] == pytest.approx(22.5)
+
+    filtered = telemetry_client.get(
+        f"/api/v1/nodes/{NODE_ID}/telemetry?range=1d&metric=host_uptime_seconds,one_wire_temperature_0"
+    )
+    assert filtered.status_code == 200
+    assert set(filtered.get_json()["data"]["series"]) == {
+        "host_uptime_seconds",
+        "one_wire_temperature_0",
+    }
