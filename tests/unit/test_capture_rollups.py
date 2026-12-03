@@ -421,3 +421,28 @@ class TestCursorFloorSeeding:
         assert (
             capture_rollups._cursor_value(conn, capture_rollups.LINK_DAYS_CURSOR) == 0
         )
+
+
+class TestOpportunisticBootRefresh:
+    def test_boot_refresh_skips_when_another_writer_holds_the_lock(self, rolled_db):
+        """Boot must not block for the busy timeout behind the capture daemon.
+
+        Every gunicorn worker calls run_boot_refresh at startup; the writer
+        lock allows one at a time, so the others have to yield immediately
+        and let the winning refresher finish the chunk.
+        """
+        now = time.time()
+        holder = sqlite3.connect(rolled_db)
+        _insert_packet(holder, now - 3600, src=1)
+        holder.commit()
+        holder.execute("BEGIN IMMEDIATE")
+        try:
+            started = time.monotonic()
+            did_work = capture_rollups.run_boot_refresh(rolled_db, budget_s=5)
+            elapsed = time.monotonic() - started
+        finally:
+            holder.rollback()
+            holder.close()
+
+        assert did_work is False
+        assert elapsed < 3, f"boot refresh waited {elapsed:.1f}s for the writer lock"

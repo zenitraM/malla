@@ -112,6 +112,12 @@ _configure_playwright_nodejs_path()
 # sentinel to the URL returned by _build_demo_database().
 PACKET_GRAPH_ROUTE = "/packet/__combined_traceroute_demo__"
 
+# Node-reach report for "Test Gateway Alpha": fixture packets heard by several
+# gateways, a known position and a boot-refreshed latest-position rollup, so the
+# page has every section (table, map, charts) populated. 7d matches the default
+# global range, keeping the navbar and the page's window buttons consistent.
+REACH_ROUTE = "/node/1128074276/reach?days=7"
+
 
 def _assemble_gif(frames_dir: Path, gif_dest: Path) -> bool:
     """Combine sequential frame PNGs into a looping animated GIF.
@@ -150,6 +156,7 @@ def _assemble_gif(frames_dir: Path, gif_dest: Path) -> bool:
 PAGES: list[tuple[str, str]] = [
     ("/", "dashboard.jpg"),
     ("/nodes", "nodes.jpg"),
+    (REACH_ROUTE, "reach.jpg"),
     ("/packets", "packets.jpg"),
     ("/chat", "chat.jpg"),
     ("/traceroute", "traceroutes.jpg"),
@@ -200,7 +207,7 @@ def _wait_until_healthy(host: str, port: int, timeout: float = 10.0) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _build_demo_database(db_path: Path) -> None:
+def _build_demo_database(db_path: Path) -> str | None:
     """Create a fresh demo SQLite DB at *db_path* using the fixtures."""
 
     if db_path.exists():
@@ -712,6 +719,9 @@ def _capture_screenshots(
         page.on("pageerror", lambda error: _LOG.error(f"BROWSER ERROR: {error}"))
 
         for route, filename in PAGES:
+            # The reach capture grows the viewport to fit the whole report;
+            # restore the standard frame for the next page.
+            page.set_viewport_size({"width": 1920, "height": 1200})
             if route == PACKET_GRAPH_ROUTE:
                 if packet_graph_url is None:
                     _LOG.warning("No demo traceroute packet – skipping graph shots")
@@ -1230,6 +1240,41 @@ def _capture_screenshots(
                     except Exception as e:
                         _LOG.warning(f"Line-of-sight setup failed: {e}")
                         pass  # Continue with screenshot even if analysis fails
+
+                elif filename == "reach.jpg":
+                    # Chart.js draws into <canvas>, and Chromium only paints the
+                    # visible viewport into a full-page screenshot: panels below
+                    # the fold come out blank. Wait for every chart, then grow
+                    # the viewport to the document height and capture without
+                    # scrolling/stitching.
+                    try:
+                        page.wait_for_function(
+                            """() => {
+                                const ids = ['reachTimeline', 'reachHistogram',
+                                             'reachCoverage', 'reachHops', 'reachHourly'];
+                                return ids.every(id => {
+                                    const host = document.getElementById(id);
+                                    const cv = host && host.querySelector('canvas');
+                                    const chart = cv && window.Chart && Chart.getChart(cv);
+                                    return chart && chart.data.datasets.some(
+                                        ds => Array.isArray(ds.data) && ds.data.length > 0
+                                    );
+                                });
+                            }""",
+                            timeout=15000,
+                        )
+                        # Let chart animations finish and the basemap tiles paint.
+                        page.wait_for_timeout(2500)
+                        height = page.evaluate(
+                            "() => Math.ceil(document.documentElement.scrollHeight)"
+                        )
+                        page.set_viewport_size(
+                            {"width": 1920, "height": min(height, 12000)}
+                        )
+                        page.wait_for_timeout(1500)
+                        screenshot_kwargs["full_page"] = False
+                    except Exception as e:
+                        _LOG.warning(f"Reach chart readiness failed: {e}")
 
                 elif route == "/chat":
                     try:

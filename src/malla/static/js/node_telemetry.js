@@ -64,28 +64,9 @@
     if (typeof window.formatTimestamp === "function") return window.formatTimestamp(ts, format);
     return new Date(ts * 1000).toLocaleString();
   }
-  function isDark() {
-    return document.documentElement.getAttribute("data-bs-theme") === "dark";
-  }
-  function themeColors() {
-    const d = isDark();
-    return {
-      tick: d ? "#adb5bd" : "#6c757d",
-      grid: d ? "rgba(255,255,255,0.09)" : "rgba(0,0,0,0.06)",
-      text: d ? "#dee2e6" : "#495057",
-      crosshair: d ? "rgba(255,255,255,0.4)" : "rgba(0,0,0,0.3)",
-    };
-  }
-  function fade(color, alpha) {
-    if (alpha == null) alpha = 0.15;
-    if (typeof color === "string" && color[0] === "#" && color.length === 7) {
-      const r = parseInt(color.slice(1, 3), 16);
-      const g = parseInt(color.slice(3, 5), 16);
-      const b = parseInt(color.slice(5, 7), 16);
-      return `rgba(${r},${g},${b},${alpha})`;
-    }
-    return color;
-  }
+  const isDark = () => window.ChartTheme.isDark();
+  const themeColors = () => window.ChartTheme.colors();
+  const fade = (color, alpha) => window.ChartTheme.fade(color, alpha);
 
   // --- Perceptual band opacity ---------------------------------------------
   // A translucent band's prominence is its perceptual contrast against the
@@ -151,27 +132,7 @@
   }
 
   // Vertical crosshair drawn at chart._crosshairX (a timestamp) on every chart.
-  const crosshairPlugin = {
-    id: "telemetryCrosshair",
-    afterDatasetsDraw(chart) {
-      const x = chart._crosshairX;
-      if (x == null) return;
-      const xs = chart.scales.x;
-      if (!xs || x < xs.min || x > xs.max) return;
-      const px = xs.getPixelForValue(x);
-      const area = chart.chartArea;
-      const ctx = chart.ctx;
-      ctx.save();
-      ctx.beginPath();
-      ctx.moveTo(px, area.top);
-      ctx.lineTo(px, area.bottom);
-      ctx.lineWidth = 1;
-      ctx.setLineDash([4, 3]);
-      ctx.strokeStyle = themeColors().crosshair;
-      ctx.stroke();
-      ctx.restore();
-    },
-  };
+  const crosshairPlugin = window.ChartTheme.crosshair;
 
   class NodeTelemetryChart {
     constructor(nodeId) {

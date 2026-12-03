@@ -40,6 +40,10 @@ def stats_db(tmp_path, monkeypatch):
         "CREATE TABLE activity_node_quarter (bucket INTEGER NOT NULL,"
         " node_id INTEGER NOT NULL)"
     )
+    conn.execute(
+        "CREATE TABLE node_hour_rollup (hour_epoch INTEGER NOT NULL,"
+        " node_id INTEGER NOT NULL, packet_count INTEGER NOT NULL DEFAULT 0)"
+    )
     yield conn
     repositories._dashboard_stats_cache.clear()
     conn.close()
@@ -106,3 +110,22 @@ def test_pruned_edge_bucket_is_respected(stats_db):
 
     stats = DashboardRepository.get_stats()
     assert stats["active_nodes_24h"] == 0
+
+
+def test_nodes_seen_7d_reads_the_hourly_rollup(stats_db):
+    """The coverage denominator comes from node_hour_rollup when non-empty."""
+    now = _now()
+    hour = int(now // 3600)
+    stats_db.executemany(
+        "INSERT INTO node_hour_rollup (hour_epoch, node_id, packet_count)"
+        " VALUES (?, ?, ?)",
+        [
+            (hour - 1, 11, 1),
+            (hour - 2, 22, 1),
+            (hour - 24 * 10, 33, 1),  # outside the 7d window
+        ],
+    )
+    stats_db.commit()
+
+    stats = DashboardRepository.get_stats()
+    assert stats["nodes_seen_7d"] == 2

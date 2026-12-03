@@ -649,6 +649,31 @@
 
         <!-- Neighbors & Analytics -->
         <div class="col-lg-4">
+            <!-- Quick Actions -->
+            <div class="card mb-4">
+                <div class="card-header">
+                    <h2 class="h5"><i class="bi bi-lightning"></i> Quick Actions</h2>
+                </div>
+                <div class="card-body">
+                    <div class="d-grid gap-2">
+                        <a href="/packets?from_node={{ node.node_id }}" class="btn btn-outline-primary text-start">
+                            <i class="bi bi-box"></i> View All Packets
+                        </a>
+                        {% if location %}
+                        <a href="/map?highlight={{ node.node_id }}" class="btn btn-outline-info text-start">
+                            <i class="bi bi-map"></i> View on Map
+                        </a>
+                        {% endif %}
+                        <a href="/traceroute?from_node={{ node.node_id }}" class="btn btn-outline-warning text-start">
+                            <i class="bi bi-route"></i> View Traceroutes
+                        </a>
+                        <a href="{{ url_for('node.node_reach', node_id=node.node_id) }}" class="btn btn-outline-success text-start">
+                            <i class="bi bi-broadcast"></i> Reach
+                        </a>
+                    </div>
+                </div>
+            </div>
+
             <!-- Received Gateways -->
             {% if received_gateways %}
             <div class="card mb-4">
@@ -719,27 +744,6 @@
             </div>
             {% endif %}
 
-            <!-- Quick Actions -->
-            <div class="card">
-                <div class="card-header">
-                    <h2 class="h5"><i class="bi bi-lightning"></i> Quick Actions</h2>
-                </div>
-                <div class="card-body">
-                    <div class="d-grid gap-2">
-                        <a href="/packets?from_node={{ node.node_id }}" class="btn btn-outline-primary">
-                            <i class="bi bi-box"></i> View All Packets
-                        </a>
-                        {% if location %}
-                        <a href="/map?highlight={{ node.node_id }}" class="btn btn-outline-info">
-                            <i class="bi bi-map"></i> View on Map
-                        </a>
-                        {% endif %}
-                        <a href="/traceroute?from_node={{ node.node_id }}" class="btn btn-outline-warning">
-                            <i class="bi bi-route"></i> View Traceroutes
-                        </a>
-                    </div>
-                </div>
-            </div>
         </div>
     </div>
 </div>
