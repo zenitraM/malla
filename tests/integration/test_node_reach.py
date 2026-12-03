@@ -39,6 +39,24 @@ class TestNodeReachRoute:
         assert response.status_code == 200
         assert b"No reachable transmissions" in response.data
         assert b"Who hears this node" not in response.data
+        # Global time-range wiring still mounts on empty reports so users can
+        # widen the window from the navbar.
+        assert b"window.MallaRange" in response.data
+
+    @pytest.mark.integration
+    def test_reach_page_preserves_bang_in_map_gateway_links_and_safe_node_popup(
+        self, client
+    ):
+        response = client.get(f"/node/{REACH_NODE}/reach")
+
+        assert response.status_code == 200
+        body = response.data.decode()
+        # Gateway map links keep the leading '!' so all-digit hex IDs aren't
+        # misparsed as decimal node IDs.
+        assert "/node/${encodeURIComponent(String(g.gateway_id))}" in body
+        # Node popup uses JSON + escapeHtml rather than raw Jinja inside backticks.
+        assert "escapeHtml(" in body
+        assert "reach.day_floor" in body
 
     @pytest.mark.integration
     @pytest.mark.parametrize("query", ["?days=0", "?days=100000", "?days=nope"])

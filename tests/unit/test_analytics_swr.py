@@ -89,3 +89,37 @@ def test_stale_timeline_is_served_while_a_refresh_runs(monkeypatch):
     assert computed.wait(3.0)
     assert _wait_for(lambda: AnalyticsService._TIMELINE_CACHE[key][1] == payload)
     assert AnalyticsService.get_activity_timeline("7d", 0)["buckets"] == ["new"]
+
+
+def test_stale_refresh_propagates_flask_app_context(monkeypatch):
+    """Background SWR threads must enter the active Flask app context so
+    ``_resolve_db_path`` reads ``current_app.config['DATABASE_FILE']``."""
+    from flask import Flask, current_app, has_app_context
+
+    _clear_caches()
+    seen_db: list[str | None] = []
+    done = threading.Event()
+
+    def _compute(gateway_id, from_node, hop_count, now_ts):
+        seen_db.append(
+            current_app.config.get("DATABASE_FILE") if has_app_context() else None
+        )
+        done.set()
+        return {"fresh": True}
+
+    monkeypatch.setattr(
+        AnalyticsService, "_compute_analytics_data", staticmethod(_compute)
+    )
+    key = (None, None, None)
+    AnalyticsService._CACHE[key] = (
+        time.time() - AnalyticsService._CACHE_TTL_SEC - 1,
+        {"old": True},
+    )
+
+    app = Flask(__name__)
+    app.config["DATABASE_FILE"] = "/tmp/swr-context-test.db"
+    with app.app_context():
+        assert AnalyticsService.get_analytics_data() == {"old": True}
+
+    assert done.wait(3.0)
+    assert seen_db == ["/tmp/swr-context-test.db"]

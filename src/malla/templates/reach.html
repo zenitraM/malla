@@ -22,6 +22,12 @@
         .gw-table td, .gw-table th { padding: 3px 6px; font-size: 12px; }
     }
     .reach-mono { font-variant-numeric: tabular-nums; }
+    .hop-bar {
+        display: inline-block;
+        height: 8px;
+        border-radius: 3px;
+        vertical-align: middle;
+    }
     #reachMap.reach-map-full { height: calc(100vh - 120px); }
     @media (max-width: 900px) { #reachMap { height: 320px; } }
     .reach-marker-tip {
@@ -70,7 +76,7 @@
         </h1>
         <div class="btn-group btn-group-sm" role="group" aria-label="Window">
         {% set max_days = reach.retention_days or 30 %}
-        {% for d in (7, 14, 30) %}
+        {% for d in (1, 7, 14, 30) %}
         {% if d <= max_days %}
         <a class="btn {% if d == days %}btn-primary{% else %}btn-outline-secondary{% endif %}" data-days="{{ d }}"
            href="{{ url_for('node.node_reach', node_id=node.node_id, days=d) }}">{{ d }}d</a>
@@ -131,12 +137,12 @@
             <div class="stat-value">{{ reach.worst_day.median_reach|int }}<span class="stat-hint d-inline ms-1">gw</span></div>
         </div>
     </div>
-    {% set direct_pcts = reach.hops[0:2] | map(attribute='pct') | list %}
+    {% set direct_pct = (reach.hops | selectattr('hops', 'le', 1) | map(attribute='pct') | sum) | round(1) %}
     <div class="col-6 col-md-3">
         <div class="stat-tile h-100">
             <span class="stat-icon" aria-hidden="true"><i class="bi bi-broadcast-pin"></i></span>
             <div class="stat-label">Direct receptions (0–1 hop)</div>
-            <div class="stat-value">{{ direct_pcts | sum }}%</div>
+            <div class="stat-value">{{ direct_pct }}%</div>
         </div>
     </div>
     {% set without_dist = reach.gateways | selectattr('distance_km', 'none') | list | length %}
@@ -268,9 +274,8 @@
 <script>
 {% if reach.total_packets > 0 %}
 const reach = {{ reach | tojson }};
-const dayOffset = reach.timeline[reach.timeline.length - 1].day;
-const dayDate = d => new Date(Date.now() - (dayOffset - d) * 86400000)
-    .toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+const dayDate = d => new Date((reach.day_floor + d * 86400) * 1000)
+    .toLocaleDateString(undefined, { month: 'short', day: 'numeric', timeZone: 'UTC' });
 const labels = reach.timeline.map(t => dayDate(t.day));
 const tc = window.ChartTheme.colors();
 const palette = {
@@ -516,8 +521,8 @@ window.addEventListener('themeChanged', applyChartTheme);
     if (overlay) overlay.addTo(map);
     const bounds = [];
     if (nodePos) bounds.push(nodePos);
-    // Escala lineal de color por hops: 0 -> verde, maxHops -> rojo, con
-    // paso por naranja a mitad. maxHops es el peor promedio observado (min 4).
+    // Linear colour scale by hop count: 0 -> green, maxHops -> red, passing
+    // through orange at the midpoint. maxHops is the worst observed average (min 4).
     const maxHops = Math.max(4, ...gws.map(g => g.avg_hops ?? 0));
     const lerp = (a, b, t) => Math.round(a + (b - a) * t);
     const hopColor = h => {
@@ -526,7 +531,7 @@ window.addEventListener('themeChanged', applyChartTheme);
         if (t <= 0.5) return `rgb(${lerp(25, 253, t * 2)},${lerp(135, 126, t * 2)},${lerp(84, 20, t * 2)})`;
         return `rgb(${lerp(253, 220, (t - 0.5) * 2)},${lerp(126, 53, (t - 0.5) * 2)},${lerp(20, 69, (t - 0.5) * 2)})`;
     };
-    // Radio proporcional a la raíz del % de paquetes oídos (área ~ share).
+    // Radius proportional to sqrt of % packets heard (area ~ share).
     const radius = pct => 6 + 2.2 * Math.sqrt(pct);
     gws.forEach(g => {
         bounds.push([g.lat, g.lon]);
@@ -541,15 +546,15 @@ window.addEventListener('themeChanged', applyChartTheme);
               permanent: g.pct >= 5, direction: 'center', className: 'reach-marker-tip'
           })
           .bindPopup(`<b>${escapeHtml(g.name || g.gateway_id)}</b><br>` +
-              `<span style="opacity:.65"><a href="/node/${encodeURIComponent(String(g.gateway_id).slice(1))}">${escapeHtml(g.gateway_id)}</a> · ${escapeHtml(g.short_name || '')}</span><br>` +
+              `<span style="opacity:.65"><a href="/node/${encodeURIComponent(String(g.gateway_id))}">${escapeHtml(g.gateway_id)}</a> · ${escapeHtml(g.short_name || '')}</span><br>` +
               `${g.pct}% of packets · ${g.avg_hops ?? '?'} avg hops · ${g.distance_km ?? '?'} km`);
-        // Enlace visual nodo->gateway para los oyentes significativos.
+        // Visual node->gateway link for significant listeners.
         if (nodePos && g.pct >= 1) {
             L.polyline([nodePos, [g.lat, g.lon]], {
                 weight: Math.max(1, g.pct / 12), opacity: 0.25, color: '#6c757d'
             }).addTo(map);
         }
-        // Cadena de relay: gateway -> candidato con posición conocida.
+        // Relay chain: gateway -> candidate with known position.
         (g.relay_candidates || []).forEach(c => {
             if (c.lat == null || c.lon == null) return;
             bounds.push([c.lat, c.lon]);
@@ -570,12 +575,12 @@ window.addEventListener('themeChanged', applyChartTheme);
         L.circleMarker(nodePos, {
             radius: 8, weight: 2, color: 'var(--bs-primary, #0d6efd)',
             fillColor: 'var(--bs-primary, #0d6efd)', fillOpacity: 0.9
-        }).addTo(map).bindPopup(`<b>{{ node.node_name | e }}</b><br>this node`);
+        }).addTo(map).bindPopup(`<b>${escapeHtml({{ node.node_name | tojson }})}</b><br>this node`);
     }
     const legend = L.control({position: 'bottomleft'});
     legend.onAdd = () => {
         const d = L.DomUtil.create('div', 'reach-map-legend');
-        // Gradiente CSS con la misma interpolación que hopColor.
+        // CSS gradient matching hopColor interpolation.
         const stops = [0, .25, .5, .75, 1].map(t => `${hopColor(t * maxHops)} ${Math.round(t * 100)}%`).join(',');
         d.innerHTML = '<div>avg hops</div>' +
             `<div style="height:8px;width:140px;border-radius:4px;background:linear-gradient(to right, ${stops})"></div>` +
@@ -584,8 +589,7 @@ window.addEventListener('themeChanged', applyChartTheme);
         return d;
     };
     legend.addTo(map);
-    // Chip de profundidad media: hops típicos a los que el nodo es escuchado,
-    // ponderado por observaciones.
+    // Average depth chip: typical hop count weighted by receptions.
     const hopObs = reach.hops || [];
     const totObs = hopObs.reduce((s, h) => s + h.obs, 0);
     if (totObs > 0) {
@@ -618,19 +622,24 @@ window.addEventListener('themeChanged', applyChartTheme);
     };
     expand.addTo(map);
 })();
+{% endif %}
+
 // Global time-range drives the window: map preset -> days for this
 // server-rendered page and navigate; local buttons write back to the global
-// control so both stay in sync.
+// control so both stay in sync. Runs even on empty or position-less reports
+// so users can widen the window directly from the navbar.
 (function () {
     var PRESET_DAYS = { '15m': 1, '1h': 1, '6h': 1, '24h': 1, '7d': 7, '30d': 30, 'all': {{ reach.retention_days or 30 }} };
     var DAYS_PRESET = { 1: '24h', 7: '7d', 30: '30d' };
+    var currentDays = {{ days | int }};
     if (!window.MallaRange) return;
     window.MallaRange.onRangeChange(function (range, meta) {
         if (meta && meta.via === 'override') return;
         var days = PRESET_DAYS[range.key];
         if (!days) return; // custom: keep current window
         var here = new URLSearchParams(location.search);
-        if (parseInt(here.get('days', '14'), 10) !== days) {
+        var activeDays = parseInt(here.get('days') || String(currentDays), 10);
+        if (activeDays !== days) {
             here.set('days', days);
             location.search = here.toString();
         }
@@ -638,14 +647,13 @@ window.addEventListener('themeChanged', applyChartTheme);
     // Reflect the current global preset on the page buttons and route clicks
     // back into the global control.
     document.querySelectorAll('.node-hero [data-days]').forEach(function (b) {
-        b.addEventListener('click', function (e) {
+        b.addEventListener('click', function () {
             if (window.MallaRange && DAYS_PRESET[parseInt(b.dataset.days, 10)]) {
                 window.MallaRange.set(DAYS_PRESET[parseInt(b.dataset.days, 10)], null, { via: 'override' });
             } // else custom fall-through: plain navigation
         });
     });
 })();
-{% endif %}
 </script>
 {% endblock %}
 

@@ -6,7 +6,7 @@ import logging
 
 from flask import Blueprint, render_template
 
-from ..database.reach_repository import get_node_reach
+from ..database.reach_repository import get_node_header, get_node_reach
 
 # Import from the new modular architecture
 from ..database.repositories import NodeRepository
@@ -73,8 +73,8 @@ def node_reach(node_id):
     if node_id_int is None:
         return "Invalid node ID format", 400
 
-    node_details = NodeRepository.get_node_details(node_id_int)
-    if not node_details:
+    node = get_node_header(node_id_int)
+    if not node:
         return "Node not found", 404
 
     from flask import request
@@ -86,5 +86,5 @@ def node_reach(node_id):
 
     reach = get_node_reach(node_id_int, days=days)
     return render_template(
-        "reach.html", node=node_details["node"], reach=reach, days=days
+        "reach.html", node=node, reach=reach, days=reach["window_days"]
     )

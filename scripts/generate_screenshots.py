@@ -207,7 +207,7 @@ def _wait_until_healthy(host: str, port: int, timeout: float = 10.0) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _build_demo_database(db_path: Path) -> None:
+def _build_demo_database(db_path: Path) -> str | None:
     """Create a fresh demo SQLite DB at *db_path* using the fixtures."""
 
     if db_path.exists():

@@ -248,3 +248,144 @@ def test_retention_cap_converts_hours_to_whole_days(monkeypatch):
 
     _Cfg.data_retention_hours = 0
     assert rr._retention_cap_days() == 0
+
+
+def test_mesh_packet_id_zero_and_cross_node_collisions_are_isolated(reach_db):
+    """mesh_packet_id=0 and another node's colliding packet id must never leak in."""
+    now = time.time()
+    # Uncorrelated mesh_packet_id=0 rows for this node and another node.
+    _insert(
+        reach_db,
+        from_node_id=NODE,
+        mesh_packet_id=0,
+        timestamp=now - 60,
+        gateway_id="!00000001",
+    )
+    _insert(
+        reach_db,
+        from_node_id=NODE + 1,
+        mesh_packet_id=0,
+        timestamp=now - 60,
+        gateway_id="!00000099",
+    )
+    # Colliding non-zero mesh_packet_id from a different sender.
+    _insert(
+        reach_db,
+        from_node_id=NODE,
+        mesh_packet_id=424242,
+        timestamp=now - 60,
+        gateway_id="!00000001",
+    )
+    _insert(
+        reach_db,
+        from_node_id=NODE + 1,
+        mesh_packet_id=424242,
+        timestamp=now - 60,
+        gateway_id="!00000002",
+    )
+
+    report = rr.get_node_reach(NODE, days=7)
+
+    assert report["total_packets"] == 1
+    assert report["unique_gateways"] == 1
+    assert [g["gateway_id"] for g in report["gateways"]] == ["!00000001"]
+
+
+def test_midnight_straddling_packet_counted_once(reach_db):
+    """A packet heard across UTC midnight is still one packet with reach 2."""
+    midnight = (int(time.time()) // 86400) * 86400
+    _insert(
+        reach_db,
+        from_node_id=NODE,
+        mesh_packet_id=6100,
+        timestamp=midnight - 1,
+        gateway_id="!00000001",
+    )
+    _insert(
+        reach_db,
+        from_node_id=NODE,
+        mesh_packet_id=6100,
+        timestamp=midnight + 1,
+        gateway_id="!00000002",
+    )
+
+    report = rr.get_node_reach(NODE, days=7)
+
+    assert report["total_packets"] == 1
+    assert report["median_reach"] == 2
+    assert len(report["hourly_points"]) == 1
+    assert report["hourly_points"][0]["reach"] == 2
+
+
+def test_distance_filter_runs_before_relay_cap_and_excludes_self(reach_db):
+    """Distant last-byte coincidences must not crowd out a genuine nearby relay,
+    and the originating node itself must not appear as its own relay."""
+    now = time.time()
+    gateway = "!00000001"
+    self_node = 0x000001CD  # shares last byte 0xcd with RELAY_NODE
+    _insert(
+        reach_db,
+        from_node_id=self_node,
+        mesh_packet_id=7200,
+        timestamp=now - 60,
+        gateway_id=gateway,
+        relay_node=0xCD,
+    )
+    # 4 distant coincidences with higher direct counts than the real relay.
+    far_nodes = [0x000100CD, 0x000200CD, 0x000300CD, 0x000400CD]
+    for idx, fn in enumerate(far_nodes):
+        for pkt in range(5):
+            _insert(
+                reach_db,
+                from_node_id=fn,
+                mesh_packet_id=8500 + idx * 10 + pkt,
+                timestamp=now - 120,
+                gateway_id=gateway,
+            )
+    # Genuine nearby relay with fewer direct packets.
+    _insert(
+        reach_db,
+        from_node_id=RELAY_NODE,
+        mesh_packet_id=8900,
+        timestamp=now - 120,
+        gateway_id=gateway,
+    )
+
+    conn = sqlite3.connect(reach_db)
+    conn.executemany(
+        "INSERT INTO node_latest_position"
+        " (node_id, last_seen, packet_id, latitude, longitude) VALUES (?, ?, ?, ?, ?)",
+        [
+            (0x00000001, now, 1, 40.0, 0.0),  # Prime Meridian (longitude == 0.0)
+            (RELAY_NODE, now, 2, 40.01, 0.01),
+            *[(fn, now, 10 + i, 48.0, 10.0) for i, fn in enumerate(far_nodes)],
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    report = rr.get_node_reach(self_node, days=7)
+
+    candidates = report["gateways"][0]["relay_candidates"]
+    assert [c["node_id"] for c in candidates] == [RELAY_NODE]
+    # Gateway at longitude 0.0 was preserved, not dropped as falsy.
+    assert report["gateways"][0]["lon"] == 0.0
+
+
+def test_prime_meridian_position_preserved_and_null_island_dropped(reach_db):
+    now = time.time()
+    conn = sqlite3.connect(reach_db)
+    conn.executemany(
+        "INSERT INTO node_latest_position"
+        " (node_id, last_seen, packet_id, latitude, longitude) VALUES (?, ?, ?, ?, ?)",
+        [
+            (NODE, now, 1, 40.4, 0.0),
+            (NODE + 1, now, 2, 0.0, 0.0),
+        ],
+    )
+    conn.commit()
+    conn.row_factory = sqlite3.Row
+    cur = conn.cursor()
+    assert rr._resolve_node_position(cur, NODE) == (40.4, 0.0)
+    assert rr._resolve_node_position(cur, NODE + 1) is None
+    conn.close()

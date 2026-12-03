@@ -744,11 +744,11 @@ def run_boot_refresh(
         return False
     conn = sqlite3.connect(db_path, timeout=lock_timeout_ms / 1000)
     try:
-        conn.execute(f"PRAGMA busy_timeout={lock_timeout_ms}")
-        if not has_pending_work(conn):
-            return False
-        started = time.monotonic()
         try:
+            conn.execute(f"PRAGMA busy_timeout={lock_timeout_ms}")
+            if not has_pending_work(conn):
+                return False
+            started = time.monotonic()
             stats = refresh(conn, budget_s=budget_s)
         except sqlite3.OperationalError as exc:
             if "locked" in str(exc) or "busy" in str(exc):

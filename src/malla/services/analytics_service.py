@@ -7,6 +7,7 @@ import sqlite3
 import threading
 import time
 from collections import defaultdict
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from typing import Any
 
@@ -39,6 +40,18 @@ def _signal_index_hint() -> str:
 # do not hit the database multiple times. This is intentionally simple to keep
 # dependencies minimal; for a multi-process deployment a proper cache (e.g.
 # Redis) should be used instead.
+
+
+def _current_flask_app() -> Any:
+    """Capture the active Flask app (if any) so background threads resolve the same DB."""
+    try:
+        from flask import current_app, has_app_context
+
+        if has_app_context():
+            return current_app._get_current_object()  # type: ignore[attr-defined]
+    except Exception:  # pragma: no cover - Flask absent or outside app context
+        pass
+    return None
 
 
 class AnalyticsService:
@@ -82,12 +95,17 @@ class AnalyticsService:
 
         if cached is not None:
             if start_refresh:
-                threading.Thread(
-                    target=AnalyticsService._refresh_analytics_cache,
-                    args=(cache_key, gateway_id, from_node, hop_count),
-                    name="malla-analytics-refresh",
-                    daemon=True,
-                ).start()
+                app = _current_flask_app()
+                try:
+                    threading.Thread(
+                        target=AnalyticsService._refresh_analytics_cache,
+                        args=(cache_key, gateway_id, from_node, hop_count, app),
+                        name="malla-analytics-refresh",
+                        daemon=True,
+                    ).start()
+                except Exception:  # noqa: BLE001 - never leave key stuck refreshing
+                    with AnalyticsService._CACHE_LOCK:
+                        AnalyticsService._CACHE_REFRESHING.discard(cache_key)
             return cached[1]
 
         logger.info(
@@ -115,13 +133,16 @@ class AnalyticsService:
         gateway_id: str | None,
         from_node: int | None,
         hop_count: int | None,
+        app: Any = None,
     ) -> None:
         """Recompute one stale cache entry off the request path."""
+        ctx = app.app_context() if app is not None else nullcontext()
         try:
-            now_ts = time.time()
-            result = AnalyticsService._compute_analytics_data(
-                gateway_id, from_node, hop_count, now_ts
-            )
+            with ctx:
+                now_ts = time.time()
+                result = AnalyticsService._compute_analytics_data(
+                    gateway_id, from_node, hop_count, now_ts
+                )
             with AnalyticsService._CACHE_LOCK:
                 AnalyticsService._CACHE[cache_key] = (now_ts, result)
             logger.info("Analytics data refreshed in background")
@@ -677,12 +698,17 @@ class AnalyticsService:
 
         if cached is not None:
             if start_refresh:
-                threading.Thread(
-                    target=AnalyticsService._refresh_timeline_cache,
-                    args=cache_key,
-                    name="malla-timeline-refresh",
-                    daemon=True,
-                ).start()
+                app = _current_flask_app()
+                try:
+                    threading.Thread(
+                        target=AnalyticsService._refresh_timeline_cache,
+                        args=(range_key, tz_offset_minutes, app),
+                        name="malla-timeline-refresh",
+                        daemon=True,
+                    ).start()
+                except Exception:  # noqa: BLE001 - never leave key stuck refreshing
+                    with AnalyticsService._TIMELINE_LOCK:
+                        AnalyticsService._TIMELINE_REFRESHING.discard(cache_key)
             return cached[1]
 
         result = AnalyticsService._compute_activity_timeline(
@@ -693,13 +719,17 @@ class AnalyticsService:
         return result
 
     @staticmethod
-    def _refresh_timeline_cache(range_key: str, tz_offset_minutes: int) -> None:
+    def _refresh_timeline_cache(
+        range_key: str, tz_offset_minutes: int, app: Any = None
+    ) -> None:
         """Recompute one stale timeline entry off the request path."""
         cache_key = (range_key, tz_offset_minutes)
+        ctx = app.app_context() if app is not None else nullcontext()
         try:
-            result = AnalyticsService._compute_activity_timeline(
-                range_key, tz_offset_minutes
-            )
+            with ctx:
+                result = AnalyticsService._compute_activity_timeline(
+                    range_key, tz_offset_minutes
+                )
             with AnalyticsService._TIMELINE_LOCK:
                 AnalyticsService._TIMELINE_CACHE[cache_key] = (time.time(), result)
         except Exception as e:  # noqa: BLE001 - background must never raise

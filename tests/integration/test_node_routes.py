@@ -224,6 +224,10 @@ def test_node_detail_quick_actions_sit_above_received_gateways(client):
     import re
 
     section = html[quick:gateways]
-    buttons = re.findall(r'<a href="[^"]*" class="btn btn-outline-[^"]*text-start">(.*?)</a>', section, re.S)
+    buttons = re.findall(
+        r'<a href="[^"]*" class="btn btn-outline-[^"]*text-start">(.*?)</a>',
+        section,
+        re.S,
+    )
     assert len(buttons) == 4
     assert all('<i class="bi bi-' in button for button in buttons)

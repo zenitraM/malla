@@ -93,6 +93,36 @@ def _retention_cap_days() -> int:
         return 0
 
 
+def get_node_header(node_id: int) -> dict[str, Any] | None:
+    """Lightweight node existence and display-name lookup for the reach page.
+
+    Avoids the full all-time packet/neighbor/gateway queries of
+    ``NodeRepository.get_node_details`` when only ``node_id`` and ``node_name``
+    are needed for the header and breadcrumb.
+    """
+    if node_id <= 0:
+        return None
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        row = cur.execute(
+            "SELECT node_id, long_name, short_name FROM node_info WHERE node_id = ?",
+            (node_id,),
+        ).fetchone()
+        if row:
+            name = row["long_name"] or row["short_name"] or f"!{node_id:08x}"
+            return {"node_id": row["node_id"], "node_name": name}
+        seen = cur.execute(
+            "SELECT 1 FROM packet_history WHERE from_node_id = ? LIMIT 1",
+            (node_id,),
+        ).fetchone()
+        if seen:
+            return {"node_id": node_id, "node_name": f"!{node_id:08x}"}
+        return None
+    finally:
+        conn.close()
+
+
 def get_node_reach(node_id: int, days: int = DEFAULT_WINDOW_DAYS) -> dict[str, Any]:
     """Compute the complete reach report for one node.
 
@@ -107,27 +137,29 @@ def get_node_reach(node_id: int, days: int = DEFAULT_WINDOW_DAYS) -> dict[str, A
     placeholders = ", ".join(str(p) for p in REACHABLE_PORTNUMS)
     day_floor = int(since) // 86400 * 86400
 
-    packet_filter = (
-        f"FROM packet_history "
-        f"WHERE from_node_id = :node AND timestamp >= :since "
-        f"AND mesh_packet_id IS NOT NULL AND portnum IN ({placeholders})"
+    # Filter directly on from_node_id + timestamp + non-zero mesh_packet_id so
+    # SQLite uses the sender/time index and never correlates mesh_packet_id=0
+    # or collisions from other nodes / outside the window.
+    packet_where = (
+        f"p.from_node_id = :node AND p.timestamp >= :since "
+        f"AND p.mesh_packet_id IS NOT NULL AND p.mesh_packet_id != 0 "
+        f"AND p.portnum IN ({placeholders})"
     )
 
     conn = get_db_connection()
     try:
         cur = conn.cursor()
 
-        # Per-packet gateway counts, bucketed by local day for the timeline.
+        # Per-packet gateway counts, bucketed by the UTC day the packet was
+        # first heard so a packet straddling midnight is counted once.
         rows = cur.execute(
             f"""
-            SELECT CAST((p.timestamp - :day_floor) / 86400 AS INTEGER) AS day,
+            SELECT CAST((MIN(p.timestamp) - :day_floor) / 86400 AS INTEGER) AS day,
                    COUNT(DISTINCT p.gateway_id) AS n_rx
             FROM packet_history p
-            WHERE p.mesh_packet_id IN (
-                SELECT DISTINCT mesh_packet_id {packet_filter}
-            )
+            WHERE {packet_where}
               AND p.gateway_id IS NOT NULL
-            GROUP BY day, p.mesh_packet_id
+            GROUP BY p.mesh_packet_id
             """,
             {"node": node_id, "since": since, "day_floor": day_floor},
         ).fetchall()
@@ -201,9 +233,7 @@ def get_node_reach(node_id: int, days: int = DEFAULT_WINDOW_DAYS) -> dict[str, A
                    AVG(p.snr) AS avg_snr,
                    AVG(CASE WHEN p.rssi BETWEEN -160 AND 0 THEN p.rssi END) AS avg_rssi
             FROM packet_history p
-            WHERE p.mesh_packet_id IN (
-                SELECT DISTINCT mesh_packet_id {packet_filter}
-            )
+            WHERE {packet_where}
               AND p.gateway_id IS NOT NULL
             GROUP BY p.gateway_id
             ORDER BY heard DESC
@@ -225,9 +255,7 @@ def get_node_reach(node_id: int, days: int = DEFAULT_WINDOW_DAYS) -> dict[str, A
             SELECT p.gateway_id, p.relay_node & 0xFF AS relay_byte,
                    COUNT(DISTINCT p.mesh_packet_id) AS obs
             FROM packet_history p
-            WHERE p.mesh_packet_id IN (
-                SELECT DISTINCT mesh_packet_id {packet_filter}
-            )
+            WHERE {packet_where}
               AND p.relay_node IS NOT NULL AND p.relay_node != 0
               AND p.gateway_id IS NOT NULL
             GROUP BY p.gateway_id, relay_byte
@@ -247,6 +275,14 @@ def get_node_reach(node_id: int, days: int = DEFAULT_WINDOW_DAYS) -> dict[str, A
             for gid, wanted_bytes in bytes_by_gateway.items():
                 byte_list = sorted(wanted_bytes)
                 byte_placeholders = ",".join("?" for _ in byte_list)
+                # Exclude the originating node and the gateway itself: neither
+                # is an external relay feeding the gateway.
+                excluded_ids = {node_id}
+                try:
+                    excluded_ids.add(int(str(gid).lstrip("!"), 16))
+                except ValueError:
+                    pass
+                excl_placeholders = ",".join("?" for _ in excluded_ids)
                 # Scope: relay_pair_rows comes solely from THIS node's packets
                 # (from_node_id = :node), so every candidate pair is a relay
                 # byte this node's transmissions actually carried at that
@@ -268,11 +304,12 @@ def get_node_reach(node_id: int, days: int = DEFAULT_WINDOW_DAYS) -> dict[str, A
                       AND (from_node_id & 0xFF) IN ({byte_placeholders})
                       AND hop_start = hop_limit
                       AND from_node_id IS NOT NULL
+                      AND from_node_id NOT IN ({excl_placeholders})
                     GROUP BY from_node_id
                     ORDER BY direct_obs DESC
                     LIMIT {MAX_RELAY_CANDIDATES * 4}
                     """,
-                    [gid, *byte_list],
+                    [gid, *byte_list, *sorted(excluded_ids)],
                 ).fetchall()
                 for row in direct_rows:
                     if row["byte"] not in wanted_bytes:
@@ -293,7 +330,6 @@ def get_node_reach(node_id: int, days: int = DEFAULT_WINDOW_DAYS) -> dict[str, A
 
         for cands in relay_by_gateway.values():
             cands.sort(key=lambda c: -c["obs"])
-            del cands[MAX_RELAY_CANDIDATES:]
 
         # Names and positions for every relay candidate, so the table can link
         # them and the map can draw the gateway -> likely-relay edges.
@@ -324,8 +360,9 @@ def get_node_reach(node_id: int, days: int = DEFAULT_WINDOW_DAYS) -> dict[str, A
 
         # Distance sanity: a relay only makes sense within radio range of the
         # gateway it feeds. Drop candidates whose known position puts them
-        # beyond MAX_RELAY_DISTANCE_KM of that gateway; the byte match alone
-        # would otherwise keep nodes that merely share the last byte.
+        # beyond MAX_RELAY_DISTANCE_KM of that gateway *before* truncating to
+        # MAX_RELAY_CANDIDATES so distant last-byte coincidences never crowd
+        # out genuine nearby relays.
         if relay_by_gateway:
             gw_pos_lookup = _resolve_gateway_positions(
                 cur, list(relay_by_gateway.keys())
@@ -333,6 +370,7 @@ def get_node_reach(node_id: int, days: int = DEFAULT_WINDOW_DAYS) -> dict[str, A
             for gid in list(relay_by_gateway.keys()):
                 gw_pos = gw_pos_lookup.get(gid)
                 if not gw_pos:
+                    del relay_by_gateway[gid][MAX_RELAY_CANDIDATES:]
                     continue
                 kept = []
                 for c in relay_by_gateway[gid]:
@@ -345,7 +383,7 @@ def get_node_reach(node_id: int, days: int = DEFAULT_WINDOW_DAYS) -> dict[str, A
                     ):
                         kept.append(c)
                 if kept:
-                    relay_by_gateway[gid] = kept
+                    relay_by_gateway[gid] = kept[:MAX_RELAY_CANDIDATES]
                 else:
                     del relay_by_gateway[gid]
 
@@ -357,9 +395,7 @@ def get_node_reach(node_id: int, days: int = DEFAULT_WINDOW_DAYS) -> dict[str, A
             f"""
             SELECT COUNT(DISTINCT p.gateway_id)
             FROM packet_history p
-            WHERE p.mesh_packet_id IN (
-                SELECT DISTINCT mesh_packet_id {packet_filter}
-            )
+            WHERE {packet_where}
               AND p.gateway_id IS NOT NULL
             """,
             {"node": node_id, "since": since},
@@ -417,11 +453,10 @@ def get_node_reach(node_id: int, days: int = DEFAULT_WINDOW_DAYS) -> dict[str, A
                    COUNT(DISTINCT p.mesh_packet_id || '/' || p.gateway_id) AS obs,
                    AVG(p.snr) AS avg_snr
             FROM packet_history p
-            WHERE p.mesh_packet_id IN (
-                SELECT DISTINCT mesh_packet_id {packet_filter}
-            )
-            AND p.hop_start IS NOT NULL AND p.hop_limit IS NOT NULL
-            AND (p.hop_start - p.hop_limit) BETWEEN 0 AND {MAX_HOP_DEPTH}
+            WHERE {packet_where}
+              AND p.gateway_id IS NOT NULL
+              AND p.hop_start IS NOT NULL AND p.hop_limit IS NOT NULL
+              AND (p.hop_start - p.hop_limit) BETWEEN 0 AND {MAX_HOP_DEPTH}
             GROUP BY hops ORDER BY hops
             """,
             {"node": node_id, "since": since},
@@ -443,14 +478,13 @@ def get_node_reach(node_id: int, days: int = DEFAULT_WINDOW_DAYS) -> dict[str, A
         # variance across days stays visible) and the overall average.
         hour_rows = cur.execute(
             f"""
-            SELECT CAST((p.timestamp - :day_floor) / 86400 AS INTEGER) AS day,
-                   CAST(strftime('%H', p.timestamp, 'unixepoch') AS INTEGER) AS hour,
+            SELECT CAST((MIN(p.timestamp) - :day_floor) / 86400 AS INTEGER) AS day,
+                   CAST(strftime('%H', MIN(p.timestamp), 'unixepoch') AS INTEGER) AS hour,
                    COUNT(DISTINCT p.gateway_id) AS n_rx
             FROM packet_history p
-            WHERE p.mesh_packet_id IN (
-                SELECT DISTINCT mesh_packet_id {packet_filter}
-            )
-            GROUP BY day, hour, p.mesh_packet_id
+            WHERE {packet_where}
+              AND p.gateway_id IS NOT NULL
+            GROUP BY p.mesh_packet_id
             """,
             {"node": node_id, "since": since, "day_floor": day_floor},
         ).fetchall()
@@ -476,6 +510,7 @@ def get_node_reach(node_id: int, days: int = DEFAULT_WINDOW_DAYS) -> dict[str, A
 
         return {
             "window_days": days,
+            "day_floor": day_floor,
             "retention_days": retention_days or None,
             "total_packets": total_packets,
             "unique_gateways": unique_gateways,
@@ -553,7 +588,12 @@ def _resolve_node_position(cur, node_id: int) -> tuple[float, float] | None:
         "WHERE node_id = ? AND latitude IS NOT NULL AND longitude IS NOT NULL",
         (node_id,),
     ).fetchone()
-    if not row or not row["latitude"] or not row["longitude"]:
+    if (
+        not row
+        or row["latitude"] is None
+        or row["longitude"] is None
+        or (row["latitude"] == 0 and row["longitude"] == 0)
+    ):
         return None
     return row["latitude"], row["longitude"]
 
@@ -577,6 +617,7 @@ def _resolve_gateway_positions(
         FROM node_latest_position
         WHERE node_id IN ({placeholders})
           AND latitude IS NOT NULL AND longitude IS NOT NULL
+          AND NOT (latitude = 0 AND longitude = 0)
         """,
         ints,
     ).fetchall()
@@ -596,6 +637,7 @@ def _resolve_node_id_positions(
         FROM node_latest_position
         WHERE node_id IN ({placeholders})
           AND latitude IS NOT NULL AND longitude IS NOT NULL
+          AND NOT (latitude = 0 AND longitude = 0)
         """,
         node_ids,
     ).fetchall()
@@ -605,6 +647,7 @@ def _resolve_node_id_positions(
 def _empty_report(days: int) -> dict[str, Any]:
     return {
         "window_days": days,
+        "day_floor": int(time.time() - days * 86400) // 86400 * 86400,
         "retention_days": _retention_cap_days() or None,
         "total_packets": 0,
         "unique_gateways": 0,
