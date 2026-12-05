@@ -40,5 +40,8 @@ jobs:
       - name: Run linting
         run: nix develop --command make lint
 
+      - name: Run JavaScript unit tests
+        run: nix develop --command make test-js
+
       - name: Run tests
         run: nix develop --command uv run pytest -n 4 --tb=line --no-header --quiet

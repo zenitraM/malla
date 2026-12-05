@@ -2,12 +2,15 @@
  * Node telemetry history charts.
  *
  * Renders one full-width Chart.js line chart per metric group (Environment /
- * Power / Radio) the node reports. Features: range buttons, drag/double-click/
- * button zoom (1-day minimum, synced across charts), per-metric summary stats
- * over the visible window, a synced crosshair + tooltip across all charts,
- * legend hover to highlight a metric and reveal its axis, a zero-baseline
- * toggle, an offline note, dark-mode-aware colours, smooth (monotone) curves,
- * and line breaks across gaps longer than 24 hours.
+ * Weather / Air Quality / ...) the node reports. Within a chart, series in the
+ * same unit share one y-axis, so every drawn line has a visible axis; a chart
+ * with two units gets one left and one right axis, three or more puts the rest
+ * on the right (legend hover shows them). Features: range buttons, drag/double-
+ * click/button zoom (1-day minimum, synced across charts), per-metric summary
+ * stats over the visible window, a synced crosshair + tooltip across all charts,
+ * legend hover to highlight a metric, a zero-baseline toggle, an offline note,
+ * dark-mode-aware colours, smooth (monotone) curves, and line breaks across gaps
+ * longer than 24 hours.
  *
  * Resolution follows the view: a wide window is served as a smooth average line
  * with a faded min/max band; zooming in refetches that window and, once it is
@@ -53,6 +56,12 @@
     (series && series.label) ||
     METRIC_LABELS[metric] ||
     metric.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+
+  // Series in the same unit share one y-axis (all one-wire probes on °C, both
+  // particle counts on #/0.1L); a chart gets one left axis and, for a second
+  // unit, one right axis. Chart.js keys scales by id, so the unit is the id.
+  const axisIdFor = (unit) => "y_" + (unit || "value");
+  const axisTitle = (unit) => unit || "value";
 
   // Chart order for the groups the backend tags series with; groups it sends
   // that are not listed here are appended after these, in payload order.
@@ -398,7 +407,13 @@
       metrics.forEach((metric, idx) => {
         const s = series[metric];
         const color = COLORS[idx % COLORS.length];
-        const axisId = "y_" + metric;
+        // One axis per unit, not per metric: sensors in the same unit share a
+        // scale, so every visible line is plotted against the axis shown next
+        // to it. A per-metric axis leaves all but the first two lines bound to
+        // hidden axes — their own scale is invisible and unrelated to the
+        // displayed ticks.
+        const axisId = axisIdFor(s.unit);
+        const firstForAxis = !axisUnits[axisId];
         const hasBand = !!(s.band && s.band.length);
         // Faded min/max envelope for aggregated (wide-range) data. Two hidden
         // datasets — lower (min) then upper (max) filled down to it. The backend
@@ -449,18 +464,21 @@
                   ctx.p1.parsed.x - ctx.p0.parsed.x > GAP_LIMIT ? "rgba(0,0,0,0)" : undefined,
               },
         });
-        const visible = idx < 2;
-        axisOrigDisplay[axisId] = visible;
-        axisUnits[axisId] = s.unit || "";
-        scales[axisId] = {
-          position: idx === 1 ? "right" : "left",
-          display: visible,
-          title: { display: visible, text: s.unit || labelFor(metric, s), color: tc.text },
-          ticks: { color: tc.tick },
-          grid: { drawOnChartArea: idx === 0, color: tc.grid },
-        };
-        this.applyZeroScale(scales[axisId], s.unit || "");
+        if (firstForAxis) {
+          const side = Object.keys(axisUnits).length === 0 ? "left" : "right";
+          axisOrigDisplay[axisId] = true;
+          axisUnits[axisId] = s.unit || "";
+          scales[axisId] = {
+            position: side,
+            display: true,
+            title: { display: true, text: axisTitle(s.unit), color: tc.text },
+            ticks: { color: tc.tick },
+            grid: { drawOnChartArea: side === "left", color: tc.grid },
+          };
+          this.applyZeroScale(scales[axisId], s.unit || "");
+        }
       });
+
 
       const self = this;
       const chart = new Chart(canvas, {
@@ -793,4 +811,6 @@
   }
 
   window.NodeTelemetryChart = NodeTelemetryChart;
+  // Exposed for the chart-axis tests (no Node build step in this project).
+  window.NodeTelemetryAxes = { axisIdFor, axisTitle };
 })();
