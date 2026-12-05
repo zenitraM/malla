@@ -16,18 +16,27 @@ const assert = require("node:assert/strict");
 const SRC = path.join(__dirname, "../../src/malla/static/js/node_telemetry.js");
 
 function loadModule() {
-  const el = () => ({
-    style: {},
-    dataset: {},
-    classList: { toggle() {}, add() {}, remove() {} },
-    appendChild() {},
-    addEventListener() {},
-    querySelectorAll: () => [],
-    getContext: () => ({}),
-    getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 320 }),
-  });
+  const el = () => {
+    const node = {
+      style: {},
+      dataset: {},
+      className: "",
+      textContent: "",
+      children: [],
+      classList: { toggle() {}, add() {}, remove() {} },
+      appendChild(child) {
+        this.children.push(child);
+      },
+      addEventListener() {},
+      querySelectorAll: () => [],
+      getContext: () => ({}),
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 320 }),
+    };
+    return node;
+  };
+  const body = el();
   globalThis.document = {
-    getElementById: () => el(),
+    getElementById: () => body,
     createElement: () => el(),
     documentElement: el(),
     addEventListener() {},
@@ -58,7 +67,7 @@ function loadModule() {
   };
   // eslint-disable-next-line no-eval
   eval(fs.readFileSync(SRC, "utf8"));
-  return { captured, chart: new window.NodeTelemetryChart(1) };
+  return { captured, chart: new window.NodeTelemetryChart(1), body };
 }
 
 function series(label, unit, group, values) {
@@ -77,8 +86,8 @@ function axesOf(cfg) {
 }
 
 test("series sharing a unit share one visible axis", () => {
-  const { captured, chart } = loadModule();
-  chart.chartsEl = document.getElementById("x");
+  const { captured, chart, body } = loadModule();
+  chart.chartsEl = body;
   chart.render({
     one_wire_temperature_ch0: series("One Wire Temperature Ch0", "°C", "environment", [5.5, 6]),
     one_wire_temperature_ch1: series("One Wire Temperature Ch1", "°C", "environment", [7.4, 7]),
@@ -87,30 +96,50 @@ test("series sharing a unit share one visible axis", () => {
     temperature: series("Temperature", "°C", "environment", [6.2, 6.5]),
   });
 
-  const axes = axesOf(captured[0]);
-  assert.deepEqual(axes, [{ id: "y_°C", side: "left", shown: true }]);
+  assert.equal(captured.length, 1);
+  assert.deepEqual(axesOf(captured[0]), [{ id: "y_°C", side: "left", shown: true }]);
   for (const ds of captured[0].data.datasets) {
     assert.equal(ds.yAxisID, "y_°C");
   }
 });
 
-test("a chart with two units shows one axis on each side", () => {
-  const { captured, chart } = loadModule();
-  chart.chartsEl = document.getElementById("x");
+test("a group reporting several units becomes one chart per unit", () => {
+  const { captured, chart, body } = loadModule();
+  chart.chartsEl = body;
   chart.render({
-    pm25_environmental: series("PM2.5 (environmental)", "µg/m³", "air_quality", [12, 9]),
-    particles_03um: series("Particles 03um", "#/0.1L", "air_quality", [800, 700]),
+    wind_speed: series("Wind Speed", "m/s", "weather", [2.2, 3]),
+    wind_gust: series("Wind Gust", "m/s", "weather", [4, 5]),
+    wind_direction: series("Wind Direction", "°", "weather", [167, 170]),
+    rainfall_1h: series("Rainfall 1h", "mm", "weather", [0.2, 0.4]),
   });
 
-  const axes = axesOf(captured[0]);
-  assert.equal(axes.length, 2);
+  // One chart per unit, each with exactly one visible left axis.
+  assert.equal(captured.length, 3);
+  const titles = body.children.map((col) => col.children[0].textContent);
+  assert.deepEqual(titles, ["Weather · °", "Weather · m/s", "Weather · mm"]);
+  for (const cfg of captured) {
+    const axes = axesOf(cfg);
+    assert.equal(axes.length, 1);
+    assert.equal(axes[0].side, "left");
+    assert.ok(axes[0].shown);
+    for (const ds of cfg.data.datasets) {
+      assert.equal(ds.yAxisID, axes[0].id);
+    }
+  }
+});
+
+test("a single-unit group keeps its plain title", () => {
+  const { captured, chart, body } = loadModule();
+  chart.chartsEl = body;
+  chart.render({
+    one_wire_temperature_ch0: series("One Wire Temperature Ch0", "°C", "environment", [5.5, 6]),
+    temperature: series("Temperature", "°C", "environment", [6.2, 6.5]),
+  });
   assert.deepEqual(
-    axes.map((a) => a.side).sort(),
-    ["left", "right"]
+    body.children.map((col) => col.children[0].textContent),
+    ["Environment"]
   );
-  assert.ok(axes.every((a) => a.shown));
-  const used = new Set(captured[0].data.datasets.map((ds) => ds.yAxisID));
-  assert.deepEqual([...used].sort(), axes.map((a) => a.id).sort());
+  assert.equal(captured.length, 1);
 });
 
 test("axes are keyed by unit, not by metric name", () => {

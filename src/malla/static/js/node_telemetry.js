@@ -1,11 +1,12 @@
 /*
  * Node telemetry history charts.
  *
- * Renders one full-width Chart.js line chart per metric group (Environment /
- * Weather / Air Quality / ...) the node reports. Within a chart, series in the
- * same unit share one y-axis, so every drawn line has a visible axis; a chart
- * with two units gets one left and one right axis, three or more puts the rest
- * on the right (legend hover shows them). Features: range buttons, drag/double-
+ * Renders one full-width Chart.js line chart per metric group *and unit* the
+ * node reports (Environment / Weather / Air Quality / ...): a station sending
+ * °C, mm and m/s gets an Environment chart and three Weather charts, each with
+ * a single left axis that every one of its lines shares. Splitting by unit is
+ * what keeps the ticks readable — mixing units forces extra axes whose scales
+ * do not describe the other lines. Features: range buttons, drag/double-
  * click/button zoom (1-day minimum, synced across charts), per-metric summary
  * stats over the visible window, a synced crosshair + tooltip across all charts,
  * legend hover to highlight a metric, a zero-baseline toggle, an offline note,
@@ -301,16 +302,21 @@
     render(series) {
       this.fullMin = Infinity;
       this.fullMax = -Infinity;
-      // Group whatever the backend reported: the series list is schema-driven,
-      // so a node's own sensor set (wind, rain, air quality, one-wire probes,
-      // ...) decides the charts. Unknown groups keep their own chart at the end.
-      const groups = new Map();
+      // One chart per (group, unit): the series list is schema-driven, so a
+      // node's own sensor set (wind, rain, air quality, one-wire probes, ...)
+      // decides the charts. Mixing units in one chart would force a second
+      // axis whose scale nobody can read against the lines of the first, so a
+      // group reporting °C, mm and m/s becomes three charts. Unknown groups
+      // keep their own chart at the end.
+      const buckets = new Map();
       for (const metric of Object.keys(series)) {
         const s = series[metric];
         if (!s || !s.points || !s.points.length) continue;
         const key = GROUP_ALIAS[s.group] || s.group || "other";
-        if (!groups.has(key)) groups.set(key, []);
-        groups.get(key).push(metric);
+        const unit = s.unit || "";
+        const id = key + "\u0000" + unit;
+        if (!buckets.has(id)) buckets.set(id, { key, unit, metrics: [] });
+        buckets.get(id).metrics.push(metric);
         this.fullMin = Math.min(this.fullMin, s.points[0][0]);
         this.fullMax = Math.max(this.fullMax, s.points[s.points.length - 1][0]);
       }
@@ -318,10 +324,19 @@
         const i = GROUP_ORDER.indexOf(key);
         return i < 0 ? GROUP_ORDER.length : i;
       };
-      const ordered = [...groups.keys()].sort((a, b) => rank(a) - rank(b));
-      for (const key of ordered) {
-        const title = GROUP_TITLES[key] || labelFor(key);
-        this.charts.push(this.buildChart({ title, key }, groups.get(key), series));
+      // Group order first; inside a group, units alphabetically (unit-less
+      // series last) so the chart stack is stable across reloads.
+      const unitRank = (u) => (u ? u : "\uffff");
+      const ordered = [...buckets.values()].sort(
+        (a, b) =>
+          rank(a.key) - rank(b.key) ||
+          unitRank(a.unit).localeCompare(unitRank(b.unit))
+      );
+      const split = new Set(ordered.map((b) => b.key)).size < ordered.length;
+      for (const b of ordered) {
+        const base = GROUP_TITLES[b.key] || labelFor(b.key);
+        const title = split ? `${base} · ${b.unit || "value"}` : base;
+        this.charts.push(this.buildChart({ title, key: b.key }, b.metrics, series));
       }
       if (this.hintEl) this.hintEl.style.display = this.charts.length ? "" : "none";
       if (!this.charts.length) this.showEmpty(true, "No telemetry reported by this node.");
@@ -407,11 +422,8 @@
       metrics.forEach((metric, idx) => {
         const s = series[metric];
         const color = COLORS[idx % COLORS.length];
-        // One axis per unit, not per metric: sensors in the same unit share a
-        // scale, so every visible line is plotted against the axis shown next
-        // to it. A per-metric axis leaves all but the first two lines bound to
-        // hidden axes — their own scale is invisible and unrelated to the
-        // displayed ticks.
+        // One unit per chart (render splits by unit), so every series shares
+        // the single left axis: what the ticks say is what every line means.
         const axisId = axisIdFor(s.unit);
         const firstForAxis = !axisUnits[axisId];
         const hasBand = !!(s.band && s.band.length);
@@ -465,15 +477,14 @@
               },
         });
         if (firstForAxis) {
-          const side = Object.keys(axisUnits).length === 0 ? "left" : "right";
           axisOrigDisplay[axisId] = true;
           axisUnits[axisId] = s.unit || "";
           scales[axisId] = {
-            position: side,
+            position: "left",
             display: true,
             title: { display: true, text: axisTitle(s.unit), color: tc.text },
             ticks: { color: tc.tick },
-            grid: { drawOnChartArea: side === "left", color: tc.grid },
+            grid: { drawOnChartArea: true, color: tc.grid },
           };
           this.applyZeroScale(scales[axisId], s.unit || "");
         }
