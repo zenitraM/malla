@@ -1,13 +1,17 @@
 /*
  * Node telemetry history charts.
  *
- * Renders one full-width Chart.js line chart per metric group (Environment /
- * Power / Radio) the node reports. Features: range buttons, drag/double-click/
- * button zoom (1-day minimum, synced across charts), per-metric summary stats
- * over the visible window, a synced crosshair + tooltip across all charts,
- * legend hover to highlight a metric and reveal its axis, a zero-baseline
- * toggle, an offline note, dark-mode-aware colours, smooth (monotone) curves,
- * and line breaks across gaps longer than 24 hours.
+ * Renders one full-width Chart.js line chart per metric group *and unit* the
+ * node reports (Environment / Weather / Air Quality / ...): a station sending
+ * °C, mm and m/s gets an Environment chart and three Weather charts, each with
+ * a single left axis that every one of its lines shares. Splitting by unit is
+ * what keeps the ticks readable — mixing units forces extra axes whose scales
+ * do not describe the other lines. Features: range buttons, drag/double-
+ * click/button zoom (1-day minimum, synced across charts), per-metric summary
+ * stats over the visible window, a synced crosshair + tooltip across all charts,
+ * legend hover to highlight a metric, a zero-baseline toggle, an offline note,
+ * dark-mode-aware colours, smooth (monotone) curves, and line breaks across gaps
+ * longer than 24 hours.
  *
  * Resolution follows the view: a wide window is served as a smooth average line
  * with a faded min/max band; zooming in refetches that window and, once it is
@@ -53,6 +57,12 @@
     (series && series.label) ||
     METRIC_LABELS[metric] ||
     metric.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+
+  // Series in the same unit share one y-axis (all one-wire probes on °C, both
+  // particle counts on #/0.1L); a chart gets one left axis and, for a second
+  // unit, one right axis. Chart.js keys scales by id, so the unit is the id.
+  const axisIdFor = (unit) => "y_" + (unit || "value");
+  const axisTitle = (unit) => unit || "value";
 
   // Chart order for the groups the backend tags series with; groups it sends
   // that are not listed here are appended after these, in payload order.
@@ -292,16 +302,21 @@
     render(series) {
       this.fullMin = Infinity;
       this.fullMax = -Infinity;
-      // Group whatever the backend reported: the series list is schema-driven,
-      // so a node's own sensor set (wind, rain, air quality, one-wire probes,
-      // ...) decides the charts. Unknown groups keep their own chart at the end.
-      const groups = new Map();
+      // One chart per (group, unit): the series list is schema-driven, so a
+      // node's own sensor set (wind, rain, air quality, one-wire probes, ...)
+      // decides the charts. Mixing units in one chart would force a second
+      // axis whose scale nobody can read against the lines of the first, so a
+      // group reporting °C, mm and m/s becomes three charts. Unknown groups
+      // keep their own chart at the end.
+      const buckets = new Map();
       for (const metric of Object.keys(series)) {
         const s = series[metric];
         if (!s || !s.points || !s.points.length) continue;
         const key = GROUP_ALIAS[s.group] || s.group || "other";
-        if (!groups.has(key)) groups.set(key, []);
-        groups.get(key).push(metric);
+        const unit = s.unit || "";
+        const id = key + "\u0000" + unit;
+        if (!buckets.has(id)) buckets.set(id, { key, unit, metrics: [] });
+        buckets.get(id).metrics.push(metric);
         this.fullMin = Math.min(this.fullMin, s.points[0][0]);
         this.fullMax = Math.max(this.fullMax, s.points[s.points.length - 1][0]);
       }
@@ -309,10 +324,19 @@
         const i = GROUP_ORDER.indexOf(key);
         return i < 0 ? GROUP_ORDER.length : i;
       };
-      const ordered = [...groups.keys()].sort((a, b) => rank(a) - rank(b));
-      for (const key of ordered) {
-        const title = GROUP_TITLES[key] || labelFor(key);
-        this.charts.push(this.buildChart({ title, key }, groups.get(key), series));
+      // Group order first; inside a group, units alphabetically (unit-less
+      // series last) so the chart stack is stable across reloads.
+      const unitRank = (u) => (u ? u : "\uffff");
+      const ordered = [...buckets.values()].sort(
+        (a, b) =>
+          rank(a.key) - rank(b.key) ||
+          unitRank(a.unit).localeCompare(unitRank(b.unit))
+      );
+      const split = new Set(ordered.map((b) => b.key)).size < ordered.length;
+      for (const b of ordered) {
+        const base = GROUP_TITLES[b.key] || labelFor(b.key);
+        const title = split ? `${base} · ${b.unit || "value"}` : base;
+        this.charts.push(this.buildChart({ title, key: b.key }, b.metrics, series));
       }
       if (this.hintEl) this.hintEl.style.display = this.charts.length ? "" : "none";
       if (!this.charts.length) this.showEmpty(true, "No telemetry reported by this node.");
@@ -398,7 +422,10 @@
       metrics.forEach((metric, idx) => {
         const s = series[metric];
         const color = COLORS[idx % COLORS.length];
-        const axisId = "y_" + metric;
+        // One unit per chart (render splits by unit), so every series shares
+        // the single left axis: what the ticks say is what every line means.
+        const axisId = axisIdFor(s.unit);
+        const firstForAxis = !axisUnits[axisId];
         const hasBand = !!(s.band && s.band.length);
         // Faded min/max envelope for aggregated (wide-range) data. Two hidden
         // datasets — lower (min) then upper (max) filled down to it. The backend
@@ -449,18 +476,20 @@
                   ctx.p1.parsed.x - ctx.p0.parsed.x > GAP_LIMIT ? "rgba(0,0,0,0)" : undefined,
               },
         });
-        const visible = idx < 2;
-        axisOrigDisplay[axisId] = visible;
-        axisUnits[axisId] = s.unit || "";
-        scales[axisId] = {
-          position: idx === 1 ? "right" : "left",
-          display: visible,
-          title: { display: visible, text: s.unit || labelFor(metric, s), color: tc.text },
-          ticks: { color: tc.tick },
-          grid: { drawOnChartArea: idx === 0, color: tc.grid },
-        };
-        this.applyZeroScale(scales[axisId], s.unit || "");
+        if (firstForAxis) {
+          axisOrigDisplay[axisId] = true;
+          axisUnits[axisId] = s.unit || "";
+          scales[axisId] = {
+            position: "left",
+            display: true,
+            title: { display: true, text: axisTitle(s.unit), color: tc.text },
+            ticks: { color: tc.tick },
+            grid: { drawOnChartArea: true, color: tc.grid },
+          };
+          this.applyZeroScale(scales[axisId], s.unit || "");
+        }
       });
+
 
       const self = this;
       const chart = new Chart(canvas, {
@@ -793,4 +822,6 @@
   }
 
   window.NodeTelemetryChart = NodeTelemetryChart;
+  // Exposed for the chart-axis tests (no Node build step in this project).
+  window.NodeTelemetryAxes = { axisIdFor, axisTitle };
 })();
