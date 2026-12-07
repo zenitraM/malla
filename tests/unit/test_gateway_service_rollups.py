@@ -70,6 +70,22 @@ def test_gateway_count_falls_back_to_packet_history(gw_db):
     assert GatewayService.get_gateway_count(hours=24) == 2
 
 
+def test_gateway_count_all_ignores_the_window(gw_db):
+    """``hours=None`` counts every retained gateway for the tile's hint."""
+    now = time.time()
+    floor = int((now - 24 * 3600) // 900) * 900
+    conn = sqlite3.connect(gw_db)
+    conn.executemany(
+        "INSERT INTO activity_gateway_quarter (bucket, gateway_id) VALUES (?, ?)",
+        [(floor + 900, "!00000001"), (floor - 100 * 900, "!0000dead")],
+    )
+    conn.commit()
+    conn.close()
+
+    assert GatewayService.get_gateway_count(hours=24) == 1
+    assert GatewayService.get_gateway_count(hours=None) == 2
+
+
 def test_gateway_statistics_totals_use_rollups(gw_db):
     now = time.time()
     floor = int((now - 24 * 3600) // 900) * 900

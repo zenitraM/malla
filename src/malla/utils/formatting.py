@@ -8,6 +8,24 @@ from datetime import UTC, datetime
 logger = logging.getLogger(__name__)
 
 
+def iso_utc(ts: float | int | datetime | None) -> str | None:
+    """Format a Unix timestamp as ISO-8601 UTC with ``Z`` suffix."""
+    if ts is None:
+        return None
+    if isinstance(ts, datetime):
+        ts = ts.timestamp()
+    return datetime.fromtimestamp(float(ts), tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def iso_fields(row: dict, *names: str) -> dict:
+    """Replace the named epoch fields with ISO strings (numeric only)."""
+    for name in names:
+        value = row.get(name)
+        if isinstance(value, int | float) and not isinstance(value, bool):
+            row[name] = iso_utc(value)
+    return row
+
+
 def format_time_ago(dt: datetime | None) -> str:
     """Format a datetime as relative time string."""
     if not dt:

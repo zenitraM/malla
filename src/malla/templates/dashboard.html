@@ -58,20 +58,13 @@
         </div>
     </div>
 
-    {% set nodes_seen_7d_safe = stats.nodes_seen_7d if stats.nodes_seen_7d and stats.nodes_seen_7d > 0 else 1 %}
-    {% set activity_pct = (stats.active_nodes_24h / nodes_seen_7d_safe * 100)|int %}
-    {% set coverage_pct = activity_pct %}
-    {% set coverage_class = 'bg-success' if activity_pct >= 70 else 'bg-warning' if activity_pct >= 40 else 'bg-danger' %}
-    {% set success_bar_class = 'bg-success' if stats.success_rate >= 95 else 'bg-warning' if stats.success_rate >= 85 else 'bg-danger' %}
-    {% set gateway_diversity = (gateway_count / 10 * 100)|int if gateway_count <= 10 else 100 %}
-
     <!-- KPI stat tiles -->
     <div class="row g-3 mb-4" id="kpi-row" role="group" aria-label="Key metrics">
         <div class="col-6 col-md-4 col-xl-2">
             <div class="stat-tile h-100">
                 <span class="stat-icon" aria-hidden="true"><i class="bi bi-router"></i></span>
                 <div class="stat-label">Total Nodes</div>
-                <div class="stat-value" id="kpi-total-nodes">{{ stats.total_nodes }}</div>
+                <div class="stat-value" id="kpi-total-nodes">—</div>
                 <div class="stat-hint">Known mesh participants</div>
             </div>
         </div>
@@ -79,23 +72,23 @@
             <div class="stat-tile accent-success h-100">
                 <span class="stat-icon" aria-hidden="true"><i class="bi bi-activity"></i></span>
                 <div class="stat-label">Active Nodes</div>
-                <div class="stat-value" id="kpi-active-nodes">{{ stats.active_nodes_24h }}</div>
-                <div class="stat-hint">{{ coverage_pct }}% of {{ stats.nodes_seen_7d }} seen in 7d</div>
+                <div class="stat-value" id="kpi-active-nodes">—</div>
+                <div class="stat-hint" id="kpi-active-hint">—</div>
             </div>
         </div>
         <div class="col-6 col-md-4 col-xl-2">
             <div class="stat-tile accent-warning h-100">
                 <span class="stat-icon" aria-hidden="true"><i class="bi bi-broadcast"></i></span>
                 <div class="stat-label">Gateways</div>
-                <div class="stat-value" id="kpi-gateways">{{ gateway_count }}</div>
-                <div class="stat-hint">Gateway diversity</div>
+                <div class="stat-value" id="kpi-gateways">—</div>
+                <div class="stat-hint" id="kpi-gateways-hint">—</div>
             </div>
         </div>
         <div class="col-6 col-md-4 col-xl-2">
             <div class="stat-tile accent-info h-100">
                 <span class="stat-icon" aria-hidden="true"><i class="bi bi-boxes"></i></span>
                 <div class="stat-label">Protocols</div>
-                <div class="stat-value" id="kpi-protocols">{{ stats.packet_types|length }}</div>
+                <div class="stat-value" id="kpi-protocols">—</div>
                 <div class="stat-hint">Message types in use</div>
             </div>
         </div>
@@ -103,16 +96,15 @@
             <div class="stat-tile h-100">
                 <span class="stat-icon" aria-hidden="true"><i class="bi bi-envelope-paper"></i></span>
                 <div class="stat-label">Total Messages</div>
-                <div class="stat-value" id="kpi-total-messages">{{ "{:,}".format(stats.total_packets) }}</div>
+                <div class="stat-value" id="kpi-total-messages">—</div>
                 <div class="stat-hint">All time</div>
             </div>
         </div>
         <div class="col-6 col-md-4 col-xl-2">
-            {% set success_accent = 'accent-success' if stats.success_rate >= 95 else 'accent-warning' if stats.success_rate >= 85 else 'accent-danger' %}
-            <div class="stat-tile {{ success_accent }} h-100" id="kpi-success-tile">
+            <div class="stat-tile h-100" id="kpi-success-tile">
                 <span class="stat-icon" aria-hidden="true"><i class="bi bi-check2-circle"></i></span>
                 <div class="stat-label">Success</div>
-                <div class="stat-value" id="kpi-success-rate">{{ stats.success_rate }}%</div>
+                <div class="stat-value" id="kpi-success-rate">—</div>
                 <div class="stat-hint">Processing reliability</div>
             </div>
         </div>
@@ -186,36 +178,36 @@
                 </div>
                 <div class="card-body d-flex flex-column">
                     <div class="mb-3">
-                        <div class="d-flex justify-content-between"><span>Network coverage</span><span class="text-secondary-emphasis small" id="healthCoverageVal">{{ activity_pct }}%</span></div>
-                        <div class="progress" role="progressbar" aria-label="Network coverage" aria-valuenow="{{ activity_pct }}" aria-valuemin="0" aria-valuemax="100" id="healthCoverageBar">
-                            <div class="progress-bar {{ coverage_class }}" style="width: {{ activity_pct }}%;" id="healthCoverageFill"></div>
+                        <div class="d-flex justify-content-between"><span>Network coverage</span><span class="text-secondary-emphasis small" id="healthCoverageVal">—</span></div>
+                        <div class="progress" role="progressbar" aria-label="Network coverage" aria-valuemin="0" aria-valuemax="100" id="healthCoverageBar">
+                            <div class="progress-bar bg-primary" style="width: 0%;" id="healthCoverageFill"></div>
                         </div>
-                        <small class="text-secondary-emphasis" id="healthCoverageNote">{{ stats.active_nodes_24h }} of {{ stats.nodes_seen_7d }} nodes seen this week active in 24h</small>
+                        <small class="text-secondary-emphasis" id="healthCoverageNote">—</small>
                     </div>
 
                     <div class="mb-3">
-                        <div class="d-flex justify-content-between"><span>Message success</span><span class="text-secondary-emphasis small" id="healthSuccessVal">{{ stats.success_rate }}%</span></div>
-                        <div class="progress" role="progressbar" aria-label="Message success rate" aria-valuenow="{{ stats.success_rate }}" aria-valuemin="0" aria-valuemax="100" id="healthSuccessBar">
-                            <div class="progress-bar {{ success_bar_class }}" style="width: {{ stats.success_rate }}%;" id="healthSuccessFill"></div>
+                        <div class="d-flex justify-content-between"><span>Message success</span><span class="text-secondary-emphasis small" id="healthSuccessVal">—</span></div>
+                        <div class="progress" role="progressbar" aria-label="Message success rate" aria-valuemin="0" aria-valuemax="100" id="healthSuccessBar">
+                            <div class="progress-bar bg-primary" style="width: 0%;" id="healthSuccessFill"></div>
                         </div>
                         <small class="text-secondary-emphasis">Packet processing reliability</small>
                     </div>
 
                     <div class="mb-3">
-                        <div class="d-flex justify-content-between"><span>Gateway diversity</span><span class="text-secondary-emphasis small" id="healthDiversityVal">{{ gateway_diversity }}%</span></div>
-                        <div class="progress" role="progressbar" aria-label="Gateway diversity" aria-valuenow="{{ gateway_diversity }}" aria-valuemin="0" aria-valuemax="100" id="healthDiversityBar">
-                            <div class="progress-bar bg-primary" style="width: {{ gateway_diversity }}%;" id="healthDiversityFill"></div>
+                        <div class="d-flex justify-content-between"><span>Gateway diversity</span><span class="text-secondary-emphasis small" id="healthDiversityVal">—</span></div>
+                        <div class="progress" role="progressbar" aria-label="Gateway diversity" aria-valuemin="0" aria-valuemax="100" id="healthDiversityBar">
+                            <div class="progress-bar bg-primary" style="width: 0%;" id="healthDiversityFill"></div>
                         </div>
-                        <small class="text-secondary-emphasis" id="healthDiversityNote">{{ gateway_count }} data source{{ 's' if gateway_count != 1 }} — more sources, better reliability</small>
+                        <small class="text-secondary-emphasis" id="healthDiversityNote">—</small>
                     </div>
 
                     <div class="row text-center mt-auto pt-3">
                         <div class="col-6 border-end">
-                            <div class="fw-bold text-primary">{{ stats.recent_packets }}</div>
+                            <div class="fw-bold text-primary" id="healthRecentPackets">—</div>
                             <small class="text-secondary-emphasis">Recent activity (1h)</small>
                         </div>
                         <div class="col-6">
-                            <div class="fw-bold text-success">{{ stats.avg_rssi|format_rssi }} dBm</div>
+                            <div class="fw-bold text-success"><span id="healthAvgRssi">—</span> dBm</div>
                             <small class="text-secondary-emphasis">Median link RSSI</small>
                         </div>
                     </div>
@@ -322,20 +314,17 @@
                     <h2 class="card-title"><i class="bi bi-pie-chart"></i> Protocol Usage (24h)</h2>
                 </div>
                 <div class="card-body">
-                    {% if stats.packet_types %}
                     <div id="packetTypesChartLoading" style="height: 240px;">
                         <div class="skeleton skeleton-chart"></div>
                     </div>
                     <div style="height: 240px; display: none;" id="packetTypesChartWrapper">
                         <canvas id="packetTypesChart"></canvas>
                     </div>
-                    {% else %}
-                    <div class="empty-state">
+                    <div class="empty-state" id="packetTypesEmpty" style="display: none;">
                         <div class="empty-state-icon"><i class="bi bi-inbox"></i></div>
                         <div class="empty-state-title">No packet data</div>
                         <div class="empty-state-description">Nothing decoded in the last 24 hours.</div>
                     </div>
-                    {% endif %}
                 </div>
             </div>
         </div>
@@ -1069,7 +1058,12 @@ function createHopDistributionChart(hopDistribution) {
 
 function createPacketTypesChart(transportTypes) {
     hideById('packetTypesChartLoading');
-    if (!transportTypes || transportTypes.length === 0) return;
+    const empty = document.getElementById('packetTypesEmpty');
+    if (!transportTypes || transportTypes.length === 0) {
+        if (empty) empty.style.display = '';
+        return;
+    }
+    if (empty) empty.style.display = 'none';
 
     hideLoadingSpinner('packetTypesChart');
     const wrapper = document.getElementById('packetTypesChartWrapper');
@@ -1358,21 +1352,20 @@ async function loadHopDistribution({ silent = true } = {}) {
     }
 }
 
-async function loadGatewayCount({ silent = true } = {}) {
-    try {
-        const { meta } = await window.MallaAPI.getDetailed(`${V1}/gateways?page=1&page_size=1`, { silent });
-        const total = meta && meta.pagination ? meta.pagination.total : null;
-        if (total !== null) {
-            setKpiText('kpi-gateways', Number(total).toLocaleString());
-            applyHealthCard({ gatewayCount: Number(total) });
-        }
-    } catch (error) { /* footer-style metric: silent */ }
+// ---------------------------------------------------------------------------
+// Summary application (KPIs + charts) — every tile is filled here from the v1
+// payload, which is the dashboard's only data source (#154).
+// ---------------------------------------------------------------------------
+function fmtNum(value) {
+    return Number(value).toLocaleString('en-US');
 }
 
-// ---------------------------------------------------------------------------
-// Summary application (KPIs + charts) — the accent class on the success tile
-// is recomputed on every refresh, never inherited from server render.
-// ---------------------------------------------------------------------------
+function fmtRssi(value) {
+    if (value === null || value === undefined) return 'N/A';
+    const n = Number(value);
+    return Number.isFinite(n) ? n.toFixed(1) : String(value);
+}
+
 function setKpiText(id, value) {
     if (value === undefined || value === null) return;
     const el = document.getElementById(id);
@@ -1392,70 +1385,61 @@ function setHealthBar(prefix, pct, cls) {
     }
 }
 
-// The health card is server-rendered; refresh it alongside the KPI tiles or
-// the same metric appears twice with different values after the first
-// auto-refresh (coverage/success from the summary, diversity from the
-// gateway count the dashboard already fetches).
-function applyHealthCard({ totals, gatewayCount }) {
-    if (totals) {
-        const seen = totals.nodes_seen_7d ?? 0;
-        const coverage = seen > 0
-            ? ((totals.active_nodes_24h || 0) / seen) * 100
-            : 0;
-        setHealthBar('healthCoverage', coverage,
-            coverage >= 70 ? 'bg-success' : coverage >= 40 ? 'bg-warning' : 'bg-danger');
-        const note = document.getElementById('healthCoverageNote');
-        if (note && totals.nodes_seen_7d !== undefined) {
-            note.textContent = `${(totals.active_nodes_24h || 0).toLocaleString()} of `
-                + `${Number(seen).toLocaleString()} nodes seen this week active in 24h`;
-        }
-        if (totals.success_rate !== undefined) {
-            const sr = totals.success_rate;
-            setHealthBar('healthSuccess', sr,
-                sr >= 95 ? 'bg-success' : sr >= 85 ? 'bg-warning' : 'bg-danger');
-        }
+function applyHealthCard(totals, signalQuality) {
+    const seen = totals.nodes_seen_7d ?? 0;
+    const coverage = seen > 0 ? ((totals.active_nodes_24h || 0) / seen) * 100 : 0;
+    setHealthBar('healthCoverage', coverage,
+        coverage >= 70 ? 'bg-success' : coverage >= 40 ? 'bg-warning' : 'bg-danger');
+    const coverageNote = document.getElementById('healthCoverageNote');
+    if (coverageNote) {
+        coverageNote.textContent = `${fmtNum(totals.active_nodes_24h || 0)} of `
+            + `${fmtNum(seen)} nodes seen this week active in 24h`;
     }
-    if (gatewayCount !== undefined && gatewayCount !== null) {
-        const diversity = gatewayCount <= 10 ? Math.round((gatewayCount / 10) * 100) : 100;
-        setHealthBar('healthDiversity', diversity, 'bg-primary');
-        const note = document.getElementById('healthDiversityNote');
-        if (note) {
-            note.textContent = `${Number(gatewayCount).toLocaleString()} data source`
-                + `${gatewayCount === 1 ? '' : 's'} — more sources, better reliability`;
-        }
+
+    const sr = totals.success_rate ?? 0;
+    setHealthBar('healthSuccess', sr,
+        sr >= 95 ? 'bg-success' : sr >= 85 ? 'bg-warning' : 'bg-danger');
+
+    const gateways = totals.gateway_count_24h ?? 0;
+    const gatewaysAll = totals.gateway_count_all ?? 0;
+    setHealthBar('healthDiversity', gateways <= 10 ? gateways * 10 : 100, 'bg-primary');
+    const diversityNote = document.getElementById('healthDiversityNote');
+    if (diversityNote) {
+        diversityNote.textContent = `${fmtNum(gateways)} heard in 24h `
+            + `(${fmtNum(gatewaysAll)} all time) — more sources, better reliability`;
     }
+
+    setKpiText('healthRecentPackets', fmtNum(totals.recent_packets ?? 0));
+    setKpiText('healthAvgRssi', fmtRssi((signalQuality || {}).avg_rssi));
 }
 
 function applySummaryKpis(summary) {
     const t = summary.totals || {};
-    applyHealthCard({ totals: t });
-    setKpiText('kpi-total-nodes', t.total_nodes?.toLocaleString());
-    setKpiText('kpi-active-nodes', t.active_nodes_24h?.toLocaleString());
-    setKpiText('kpi-total-messages', t.total_packets?.toLocaleString());
-    setKpiText('kpi-protocols', (summary.transport_types || []).length);
+    applyHealthCard(t, summary.signal_quality);
+    setKpiText('kpi-total-nodes', fmtNum(t.total_nodes ?? 0));
+    setKpiText('kpi-active-nodes', fmtNum(t.active_nodes_24h ?? 0));
+    setKpiText('kpi-total-messages', fmtNum(t.total_packets ?? 0));
+    setKpiText('kpi-gateways', fmtNum(t.gateway_count_24h ?? 0));
+    setKpiText('kpi-gateways-hint',
+        `${fmtNum(t.gateway_count_24h ?? 0)} in 24h`
+            + ` · ${fmtNum(t.gateway_count_all ?? 0)} all time`);
+    setKpiText('kpi-protocols', fmtNum((summary.transport_types || []).length));
 
-    if (t.success_rate !== undefined) {
-        setKpiText('kpi-success-rate', `${t.success_rate}%`);
-        const tile = document.getElementById('kpi-success-tile');
-        if (tile) {
-            tile.classList.remove('accent-success', 'accent-warning', 'accent-danger');
-            tile.classList.add(
-                t.success_rate >= 95 ? 'accent-success'
-                    : t.success_rate >= 85 ? 'accent-warning'
-                        : 'accent-danger'
-            );
-        }
+    const sr = t.success_rate ?? 0;
+    setKpiText('kpi-success-rate', `${sr}%`);
+    const tile = document.getElementById('kpi-success-tile');
+    if (tile) {
+        tile.classList.remove('accent-success', 'accent-warning', 'accent-danger');
+        tile.classList.add(
+            sr >= 95 ? 'accent-success'
+                : sr >= 85 ? 'accent-warning'
+                    : 'accent-danger'
+        );
     }
 
-    if (t.nodes_seen_7d !== undefined) {
-        const hint = document.querySelector('#kpi-active-nodes')?.closest('.stat-tile')?.querySelector('.stat-hint');
-        if (hint) {
-            const coverage = t.nodes_seen_7d > 0
-                ? Math.round((t.active_nodes_24h || 0) / t.nodes_seen_7d * 100)
-                : 0;
-            hint.textContent = `${coverage}% of ${Number(t.nodes_seen_7d).toLocaleString()} seen in 7d`;
-        }
-    }
+    const seen = t.nodes_seen_7d ?? 0;
+    const coverage = seen > 0 ? Math.round((t.active_nodes_24h || 0) / seen * 100) : 0;
+    setKpiText('kpi-active-hint', `${coverage}% of ${fmtNum(seen)} seen in 7d`);
 }
 
 function applySummaryCharts(summary) {
@@ -1519,7 +1503,6 @@ async function refreshDashboard({ silent = false } = {}) {
         loadGatewayActivity({ silent }),
         loadNodeActivityDistribution({ silent }),
         loadHopDistribution({ silent }),
-        loadGatewayCount({ silent: true }),
         loadRecentNodes({ silent: true }),
         loadRecentPackets({ silent: true }),
     ]);
@@ -1538,6 +1521,9 @@ document.addEventListener('DOMContentLoaded', function () {
     if (!urlKey) setRangeInUrl(timelineRange);
     syncRangeButtons(timelineRange);
 
+    // No server-rendered data: the first v1 summary fills every tile. The
+    // page itself streams immediately, so the API's latency is the page's
+    // only wait (the tiles show "—" until it lands).
     refreshDashboard();
 
     // Range switcher: only the summary endpoint is range-scoped.
