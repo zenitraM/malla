@@ -34,18 +34,18 @@ from ..config import get_config
 from ..database.connection import get_db_connection
 from ..database.packet_repository_optimized import PacketRepositoryOptimized
 from ..database.repositories import (
-    DashboardRepository,
     NodeRepository,
     PacketRepository,
     TracerouteRepository,
 )
 from ..models.traceroute import TraceroutePacket
-from ..services.analytics_service import AnalyticsService
+from ..services.dashboard_summary_service import DashboardSummaryService
 from ..services.gateway_service import GatewayService
 from ..services.location_service import LocationService
 from ..services.meshtastic_service import MeshtasticService
 from ..services.node_service import NodeNotFoundError, NodeService
 from ..services.traceroute_service import TracerouteService
+from ..utils.formatting import iso_fields, iso_utc
 from ..utils.node_utils import (
     get_bulk_node_names,
     get_bulk_node_short_names,
@@ -274,7 +274,7 @@ def _sanitize(value: Any) -> Any:
     if isinstance(value, bytes):
         return value.hex()
     if isinstance(value, datetime):
-        return _iso(value.timestamp())
+        return iso_utc(value.timestamp())
     if isinstance(value, dict):
         return {key: _sanitize(item) for key, item in value.items()}
     if isinstance(value, list | tuple | set):
@@ -282,24 +282,6 @@ def _sanitize(value: Any) -> Any:
     if hasattr(value, "__dict__"):
         return {key: _sanitize(item) for key, item in vars(value).items()}
     return value
-
-
-def _iso(ts: float | int | datetime | None) -> str | None:
-    """Format a Unix timestamp as ISO-8601 UTC with ``Z`` suffix."""
-    if ts is None:
-        return None
-    if isinstance(ts, datetime):
-        ts = ts.timestamp()
-    return datetime.fromtimestamp(float(ts), tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _iso_fields(row: dict[str, Any], *names: str) -> dict[str, Any]:
-    """Replace the named epoch fields with ISO strings (numeric only)."""
-    for name in names:
-        value = row.get(name)
-        if isinstance(value, int | float) and not isinstance(value, bool):
-            row[name] = _iso(value)
-    return row
 
 
 def _ok(data: Any, meta: dict[str, Any] | None = None) -> Response:
@@ -382,7 +364,7 @@ def _parse_timestamp(name: str) -> float | None:
     except ValueError:
         pass
     else:
-        # Reject non-finite / absurd values: _iso() raises OverflowError on
+        # Reject non-finite / absurd values: iso_utc() raises OverflowError on
         # them and the handlers only catch ValueError -> 500.
         if not (0 <= ts <= 32503680000):  # 1970..3000
             raise APIError(
@@ -520,7 +502,7 @@ def _packet_public(row: dict[str, Any]) -> dict[str, Any]:
     packet = dict(row)
     packet.pop("raw_payload", None)
     packet.pop("timestamp_str", None)
-    packet["timestamp"] = _iso(packet.get("timestamp"))
+    packet["timestamp"] = iso_utc(packet.get("timestamp"))
     packet["success"] = packet.get("processed_successfully")
     return packet
 
@@ -721,7 +703,7 @@ def _node_public(node_id: int, **fields: Any) -> dict[str, Any]:
         "has_position": None,
     }
     row.update(fields)
-    row["last_seen"] = _iso(row["last_seen"])
+    row["last_seen"] = iso_utc(row["last_seen"])
     return row
 
 
@@ -1182,7 +1164,7 @@ def nodes_list() -> Response:
         query["has_position"] = has_position
     last_seen_since = _parse_timestamp("last_seen_since")
     if last_seen_since is not None:
-        query["last_seen_since"] = _iso(last_seen_since)
+        query["last_seen_since"] = iso_utc(last_seen_since)
 
     return _ok(nodes, _pagination_meta(total, page, page_size, query))
 
@@ -1204,7 +1186,7 @@ def node_detail(node_id: str) -> Response:
     details = NodeService.get_node_info(node_id_int)
     node = details.get("node")
     if isinstance(node, dict):
-        _iso_fields(node, "first_seen", "last_updated", "last_seen")
+        iso_fields(node, "first_seen", "last_updated", "last_seen")
         if "gateway_count_24h" not in node or "packet_count_24h" not in node:
             # Same source and semantics as the legacy /api/node/<id>/info
             # endpoint: packets from the node and distinct gateways that heard
@@ -1246,7 +1228,7 @@ def node_locations(node_id: str) -> Response:
     for row in result.get("location_history", []):
         if isinstance(row, dict):
             row.pop("timestamp_str", None)
-            _iso_fields(row, "timestamp")
+            iso_fields(row, "timestamp")
         history.append(row)
 
     data = {
@@ -1326,19 +1308,19 @@ def node_telemetry(node_id: str) -> Response:
     data = {
         "node_id": node_id_int,
         "hex_id": f"!{node_id_int:08x}",
-        "window": {"start": _iso(window_start), "end": _iso(window_end)},
+        "window": {"start": iso_utc(window_start), "end": iso_utc(window_end)},
         "series": series,
         "count": result.get("count", 0),
         "decimated": result.get("decimated", False),
-        "latest": _iso(result.get("latest")),
+        "latest": iso_utc(result.get("latest")),
     }
     query: dict[str, Any] = {"node_id": f"!{node_id_int:08x}"}
     if requested_metrics is not None:
         query["metric"] = requested_metrics
     if since is not None:
-        query["since"] = _iso(since)
+        query["since"] = iso_utc(since)
     if until is not None:
-        query["until"] = _iso(until)
+        query["until"] = iso_utc(until)
     return _ok(data, {"query": query})
 
 
@@ -1438,9 +1420,9 @@ def node_packets(node_id: str) -> Response:
         if value is not None:
             query[name] = value
     if since is not None:
-        query["since"] = _iso(since)
+        query["since"] = iso_utc(since)
     if until is not None:
-        query["until"] = _iso(until)
+        query["until"] = iso_utc(until)
     if search:
         query["q"] = search
 
@@ -1526,11 +1508,11 @@ def _packet_filters() -> tuple[dict[str, Any], str | None, dict[str, Any]]:
     since = _parse_timestamp("since")
     if since is not None:
         filters["start_time"] = since
-        query["since"] = _iso(since)
+        query["since"] = iso_utc(since)
     until = _parse_timestamp("until")
     if until is not None:
         filters["end_time"] = until
-        query["until"] = _iso(until)
+        query["until"] = iso_utc(until)
 
     search = (request.args.get("q") or "").strip() or None
     if search:
@@ -1652,7 +1634,7 @@ def packet_detail(packet_id: int) -> Response:
         for row in rows:
             if isinstance(row, dict):
                 row.pop("timestamp_str", None)
-                _iso_fields(row, "timestamp")
+                iso_fields(row, "timestamp")
     return _ok(details, {"query": {"packet_id": packet_id, **_query}})
 
 
@@ -1684,7 +1666,7 @@ def _enhance_traceroute(row: dict[str, Any]) -> dict[str, Any]:
     packet = TraceroutePacket(packet_data=row, resolve_names=True)
     enhanced = dict(row)
     enhanced.pop("timestamp_str", None)
-    _iso_fields(enhanced, "timestamp")
+    iso_fields(enhanced, "timestamp")
     enhanced.update(
         {
             "has_return_path": packet.has_return_path(),
@@ -1702,7 +1684,7 @@ def _normalize_traceroutes(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     for row in rows:
         traceroute = dict(row)
         traceroute.pop("timestamp_str", None)
-        _iso_fields(traceroute, "timestamp")
+        iso_fields(traceroute, "timestamp")
         normalized.append(traceroute)
     return normalized
 
@@ -1798,9 +1780,9 @@ def traceroutes_list() -> Response:
     if group_by:
         query["group_by"] = group_by
     if since is not None:
-        query["since"] = _iso(since)
+        query["since"] = iso_utc(since)
     if until is not None:
-        query["until"] = _iso(until)
+        query["until"] = iso_utc(until)
     if from_node is not None:
         query["from"] = f"!{from_node:08x}"
     if to_node is not None:
@@ -1851,7 +1833,7 @@ def gateways_list() -> Response:
                 "unique_sources": entry["unique_sources"] if entry else None,
                 "avg_rssi": entry["avg_rssi"] if entry else None,
                 "avg_snr": entry["avg_snr"] if entry else None,
-                "last_seen": _iso(entry["last_seen"]) if entry else None,
+                "last_seen": iso_utc(entry["last_seen"]) if entry else None,
             }
         )
 
@@ -1895,7 +1877,7 @@ def gateway_detail(gateway_id: str) -> Response:
             "unique_sources": entry["unique_sources"],
             "avg_rssi": entry["avg_rssi"],
             "avg_snr": entry["avg_snr"],
-            "last_seen": _iso(entry["last_seen"]),
+            "last_seen": iso_utc(entry["last_seen"]),
         }
 
     try:
@@ -2147,55 +2129,19 @@ def node_relay_node_analysis(node_id: str):
 def stats_summary() -> Response:
     """Dashboard-level summary for the requested window.
 
+    The payload comes from ``DashboardSummaryService.build``, the same
+    builder the dashboard page renders, so the two can never disagree.
     Activity buckets use the local-day timezone logic from
     ``AnalyticsService.get_activity_timeline``; ``tz_offset`` is the viewer's
     minutes east of UTC (clamped to the real-world UTC-12..UTC+14 range).
     """
     range_key = _parse_enum("range", STATS_RANGES, "24h")
     tz_offset = _parse_int("tz_offset", 0) or 0
-    tz_offset = max(-720, min(840, tz_offset))
 
-    dashboard = DashboardRepository.get_stats()
-    analytics = AnalyticsService.get_analytics_data()
-    timeline = AnalyticsService.get_activity_timeline(
-        range_key=range_key, tz_offset_minutes=tz_offset
+    data = DashboardSummaryService.build(range_key=range_key, tz_offset=tz_offset)
+    return _ok(
+        data, {"query": {"range": data["range"], "tz_offset": data["tz_offset"]}}
     )
-
-    for node in analytics.get("top_nodes", []):
-        if isinstance(node, dict):
-            _iso_fields(node, "last_seen")
-
-    data = {
-        "range": range_key,
-        "totals": {
-            **{
-                key: dashboard[key]
-                for key in (
-                    "total_nodes",
-                    "active_nodes_24h",
-                    "nodes_seen_7d",
-                    "total_packets",
-                    "recent_packets",
-                    "success_rate",
-                )
-            },
-            # Same 24h window as the KPI's server render. The gateway
-            # collection is all-time, so its pagination total would make the
-            # tile double on the first refresh; the roster is reported
-            # separately for the tile's hint.
-            "gateway_count_24h": GatewayService.get_gateway_count(hours=24),
-            "gateway_count_all": GatewayService.get_gateway_count(hours=None),
-        },
-        "activity": {
-            "granularity": timeline.get("granularity"),
-            "buckets": timeline.get("buckets", []),
-            "pending": timeline.get("pending", False),
-        },
-        "top_nodes": analytics.get("top_nodes", []),
-        "signal_quality": analytics.get("signal_quality", {}),
-        "transport_types": analytics.get("packet_types", []),
-    }
-    return _ok(data, {"query": {"range": range_key, "tz_offset": tz_offset}})
 
 
 @api_v1_bp.route("/locations")
@@ -2245,8 +2191,8 @@ def locations_list() -> Response:
         raise APIError(
             "invalid_parameter",
             "until must be greater than since",
-            since=_iso(since),
-            until=_iso(until),
+            since=iso_utc(since),
+            until=iso_utc(until),
         )
     max_window = LOCATIONS_MAX_WINDOW_DAYS * 86400
     if until - since > max_window:
@@ -2286,7 +2232,7 @@ def locations_list() -> Response:
     for row in locations:
         if isinstance(row, dict):
             row.pop("timestamp_str", None)
-            _iso_fields(row, "timestamp")
+            iso_fields(row, "timestamp")
         rows.append(row)
 
     total = len(rows)
@@ -2294,8 +2240,8 @@ def locations_list() -> Response:
     query: dict[str, Any] = {
         "page": page,
         "page_size": page_size,
-        "since": _iso(since),
-        "until": _iso(until),
+        "since": iso_utc(since),
+        "until": iso_utc(until),
     }
     if gateway_id is not None:
         query["gateway_id"] = gateway_id
@@ -2472,9 +2418,9 @@ def meta_info() -> Response:
         "node_count": int(node_count),
         "database_size_bytes": int(db_size),
         "database_file": database_file,
-        "server_time_utc": _iso(time.time()),
+        "server_time_utc": iso_utc(time.time()),
         "data_retention_hours": int(cfg.data_retention_hours or 0),
-        "last_packet_time_utc": _iso(last_packet_ts) if last_packet_ts else None,
+        "last_packet_time_utc": iso_utc(last_packet_ts) if last_packet_ts else None,
         "ingest_lag_seconds": round(ingest_lag, 1) if ingest_lag is not None else None,
         "rollup_freshness": rollup_freshness,
         "schema_degraded": schema_degraded,

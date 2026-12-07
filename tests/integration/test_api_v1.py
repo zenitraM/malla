@@ -137,7 +137,45 @@ class TestApiV1Envelope:
         ):
             assert isinstance(totals[key], int)
         assert data["range"] == "24h"
+        assert data["tz_offset"] == 0
+        assert body["meta"]["query"] == {"range": "24h", "tz_offset": 0}
         assert "buckets" in data["activity"]
+
+    @pytest.mark.integration
+    def test_dashboard_page_renders_the_api_summary(self, client):
+        """The page and the API read one builder (#154).
+
+        The dashboard's server render must carry the exact numbers the v1
+        summary returns, so the first paint and every refresh agree and a
+        tile can never flip to a different window.
+        """
+        import re
+
+        summary = _get(client, "/api/v1/stats/summary?range=24h").get_json()["data"]
+        html = client.get("/").get_data(as_text=True)
+        totals = summary["totals"]
+
+        def shown(element_id):
+            match = re.search(rf'id="{element_id}"[^>]*>([^<]*)<', html)
+            assert match, element_id
+            return match.group(1).strip()
+
+        def grouped(value):
+            return f"{int(value):,}"
+
+        assert shown("kpi-total-nodes") == grouped(totals["total_nodes"])
+        assert shown("kpi-active-nodes") == grouped(totals["active_nodes_24h"])
+        assert shown("kpi-total-messages") == grouped(totals["total_packets"])
+        assert shown("kpi-gateways") == grouped(totals["gateway_count_24h"])
+        assert shown("kpi-gateways-hint") == (
+            f"{grouped(totals['gateway_count_24h'])} in 24h"
+            f" · {grouped(totals['gateway_count_all'])} all time"
+        )
+        assert shown("healthDiversityNote") == (
+            f"{grouped(totals['gateway_count_24h'])} heard in 24h"
+            f" ({grouped(totals['gateway_count_all'])} all time)"
+            " — more sources, better reliability"
+        )
 
     @pytest.mark.integration
     def test_stats_summary_gateway_counts_report_both_windows(self, client, app):

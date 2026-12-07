@@ -346,6 +346,14 @@ def create_app(cfg: AppConfig | None = None):  # noqa: D401
         except (ValueError, TypeError):
             return str(snr)
 
+    @app.template_filter("fmt_num")
+    def fmt_num_filter(value):
+        """Thousands-grouped integer, matching the dashboard JS formatter."""
+        try:
+            return f"{int(value):,}"
+        except (TypeError, ValueError):
+            return value
+
     @app.template_filter("format_signal")
     def format_signal_filter(value, decimals=1):
         """Template filter for consistent signal value formatting with configurable decimal places."""

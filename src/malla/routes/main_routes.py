@@ -7,9 +7,7 @@ import logging
 from flask import Blueprint, render_template, request
 
 # Import from the new modular architecture
-from ..database.repositories import (
-    DashboardRepository,
-)
+from ..services.dashboard_summary_service import DashboardSummaryService
 
 logger = logging.getLogger(__name__)
 main_bp = Blueprint("main", __name__)
@@ -17,35 +15,22 @@ main_bp = Blueprint("main", __name__)
 
 @main_bp.route("/")
 def dashboard():
-    """Dashboard route with network statistics."""
-    try:
-        # Get basic dashboard stats
-        stats = DashboardRepository.get_stats()
+    """Dashboard route with network statistics.
 
-        # Get gateway counts from the quarter rollup (the full statistics
-        # distribution is only needed on the gateway pages). The tile shows
-        # the 24h window with the all-time roster as its hint.
-        from ..services.gateway_service import GatewayService
-
-        gateway_count = GatewayService.get_gateway_count(hours=24)
-        gateway_count_all = GatewayService.get_gateway_count(hours=None)
-
-        return render_template(
-            "dashboard.html",
-            stats=stats,
-            gateway_count=gateway_count,
-            gateway_count_all=gateway_count_all,
-        )
-    except Exception as e:
-        logger.error(f"Error loading dashboard: {e}")
-        # Fallback to basic stats without gateway info
-        stats = DashboardRepository.get_stats()
-        return render_template(
-            "dashboard.html",
-            stats=stats,
-            gateway_count=0,
-            error_message="Some dashboard features may be unavailable",
-        )
+    The page renders ``DashboardSummaryService.build`` — the exact payload
+    ``GET /api/v1/stats/summary`` returns — so the first paint and every
+    auto-refresh read the same numbers (#154: the tiles used to mix a 24h
+    server render with an all-time API refresh).
+    """
+    # No local fallback: an uninitialized database raises
+    # ``sqlite3.OperationalError`` and the app-wide handler answers with the
+    # bootstrap guidance page (503), which is what the preflight contract
+    # expects. Swallowing it here would hide that guidance behind a 500.
+    summary = DashboardSummaryService.build()
+    return render_template(
+        "dashboard.html",
+        **DashboardSummaryService.template_context(summary),
+    )
 
 
 @main_bp.route("/map")
