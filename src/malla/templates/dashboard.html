@@ -88,7 +88,7 @@
                 <span class="stat-icon" aria-hidden="true"><i class="bi bi-broadcast"></i></span>
                 <div class="stat-label">Gateways</div>
                 <div class="stat-value" id="kpi-gateways">{{ gateway_count }}</div>
-                <div class="stat-hint">Gateway diversity</div>
+                <div class="stat-hint" id="kpi-gateways-hint">{{ gateway_count }} in 24h · {{ gateway_count_all }} all time</div>
             </div>
         </div>
         <div class="col-6 col-md-4 col-xl-2">
@@ -206,7 +206,7 @@
                         <div class="progress" role="progressbar" aria-label="Gateway diversity" aria-valuenow="{{ gateway_diversity }}" aria-valuemin="0" aria-valuemax="100" id="healthDiversityBar">
                             <div class="progress-bar bg-primary" style="width: {{ gateway_diversity }}%;" id="healthDiversityFill"></div>
                         </div>
-                        <small class="text-secondary-emphasis" id="healthDiversityNote">{{ gateway_count }} data source{{ 's' if gateway_count != 1 }} — more sources, better reliability</small>
+                        <small class="text-secondary-emphasis" id="healthDiversityNote">{{ gateway_count }} heard in 24h ({{ gateway_count_all }} all time) — more sources, better reliability</small>
                     </div>
 
                     <div class="row text-center mt-auto pt-3">
@@ -1358,17 +1358,6 @@ async function loadHopDistribution({ silent = true } = {}) {
     }
 }
 
-async function loadGatewayCount({ silent = true } = {}) {
-    try {
-        const { meta } = await window.MallaAPI.getDetailed(`${V1}/gateways?page=1&page_size=1`, { silent });
-        const total = meta && meta.pagination ? meta.pagination.total : null;
-        if (total !== null) {
-            setKpiText('kpi-gateways', Number(total).toLocaleString());
-            applyHealthCard({ gatewayCount: Number(total) });
-        }
-    } catch (error) { /* footer-style metric: silent */ }
-}
-
 // ---------------------------------------------------------------------------
 // Summary application (KPIs + charts) — the accent class on the success tile
 // is recomputed on every refresh, never inherited from server render.
@@ -1394,9 +1383,9 @@ function setHealthBar(prefix, pct, cls) {
 
 // The health card is server-rendered; refresh it alongside the KPI tiles or
 // the same metric appears twice with different values after the first
-// auto-refresh (coverage/success from the summary, diversity from the
-// gateway count the dashboard already fetches).
-function applyHealthCard({ totals, gatewayCount }) {
+// auto-refresh (coverage/success from the summary, diversity from the same
+// gateway counts the summary reports).
+function applyHealthCard({ totals, gatewayCount, gatewayCountAll }) {
     if (totals) {
         const seen = totals.nodes_seen_7d ?? 0;
         const coverage = seen > 0
@@ -1420,18 +1409,30 @@ function applyHealthCard({ totals, gatewayCount }) {
         setHealthBar('healthDiversity', diversity, 'bg-primary');
         const note = document.getElementById('healthDiversityNote');
         if (note) {
-            note.textContent = `${Number(gatewayCount).toLocaleString()} data source`
-                + `${gatewayCount === 1 ? '' : 's'} — more sources, better reliability`;
+            const all = gatewayCountAll !== undefined && gatewayCountAll !== null
+                ? ` (${Number(gatewayCountAll).toLocaleString()} all time)` : '';
+            note.textContent = `${Number(gatewayCount).toLocaleString()} heard in 24h`
+                + `${all} — more sources, better reliability`;
         }
     }
 }
 
 function applySummaryKpis(summary) {
     const t = summary.totals || {};
-    applyHealthCard({ totals: t });
+    applyHealthCard({
+        totals: t,
+        gatewayCount: t.gateway_count_24h,
+        gatewayCountAll: t.gateway_count_all,
+    });
     setKpiText('kpi-total-nodes', t.total_nodes?.toLocaleString());
     setKpiText('kpi-active-nodes', t.active_nodes_24h?.toLocaleString());
     setKpiText('kpi-total-messages', t.total_packets?.toLocaleString());
+    setKpiText('kpi-gateways', t.gateway_count_24h?.toLocaleString());
+    setKpiText('kpi-gateways-hint',
+        t.gateway_count_24h !== undefined && t.gateway_count_all !== undefined
+            ? `${Number(t.gateway_count_24h).toLocaleString()} in 24h`
+                + ` · ${Number(t.gateway_count_all).toLocaleString()} all time`
+            : undefined);
     setKpiText('kpi-protocols', (summary.transport_types || []).length);
 
     if (t.success_rate !== undefined) {
@@ -1519,7 +1520,6 @@ async function refreshDashboard({ silent = false } = {}) {
         loadGatewayActivity({ silent }),
         loadNodeActivityDistribution({ silent }),
         loadHopDistribution({ silent }),
-        loadGatewayCount({ silent: true }),
         loadRecentNodes({ silent: true }),
         loadRecentPackets({ silent: true }),
     ]);

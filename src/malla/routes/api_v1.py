@@ -2168,15 +2168,23 @@ def stats_summary() -> Response:
     data = {
         "range": range_key,
         "totals": {
-            key: dashboard[key]
-            for key in (
-                "total_nodes",
-                "active_nodes_24h",
-                "nodes_seen_7d",
-                "total_packets",
-                "recent_packets",
-                "success_rate",
-            )
+            **{
+                key: dashboard[key]
+                for key in (
+                    "total_nodes",
+                    "active_nodes_24h",
+                    "nodes_seen_7d",
+                    "total_packets",
+                    "recent_packets",
+                    "success_rate",
+                )
+            },
+            # Same 24h window as the KPI's server render. The gateway
+            # collection is all-time, so its pagination total would make the
+            # tile double on the first refresh; the roster is reported
+            # separately for the tile's hint.
+            "gateway_count_24h": GatewayService.get_gateway_count(hours=24),
+            "gateway_count_all": GatewayService.get_gateway_count(hours=None),
         },
         "activity": {
             "granularity": timeline.get("granularity"),

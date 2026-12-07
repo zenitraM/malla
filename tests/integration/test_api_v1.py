@@ -128,10 +128,65 @@ class TestApiV1Envelope:
         ):
             assert key in data
         totals = data["totals"]
-        for key in ("total_nodes", "active_nodes_24h", "total_packets"):
+        for key in (
+            "total_nodes",
+            "active_nodes_24h",
+            "total_packets",
+            "gateway_count_24h",
+            "gateway_count_all",
+        ):
             assert isinstance(totals[key], int)
         assert data["range"] == "24h"
         assert "buckets" in data["activity"]
+
+    @pytest.mark.integration
+    def test_stats_summary_gateway_counts_report_both_windows(self, client, app):
+        """Regression (#154): the Gateways tile reports both windows.
+
+        The server render counts gateways heard in 24h; the refresh used to
+        overwrite it with the all-time gateway collection's total. The summary
+        must report the 24h count and the all-time roster separately so the
+        tile can show both without doubling.
+        """
+        # Gateway counts are memoized process-wide (no db path in the key).
+        from src.malla.services.gateway_service import GatewayService
+
+        GatewayService._cache.clear()
+        now = time.time()
+        conn = sqlite3.connect(app.config["DATABASE_FILE"])
+        try:
+            for gateway_id, ts in (
+                ("!0dd00001", now - 3 * 86400),
+                ("!0ee00001", now - 600),
+            ):
+                conn.execute(
+                    "INSERT INTO packet_history (timestamp, topic,"
+                    " from_node_id, gateway_id, portnum_name,"
+                    " processed_successfully) VALUES (?, '!seed', 1, ?,"
+                    " 'TEXT_MESSAGE_APP', 1)",
+                    (ts, gateway_id),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+        try:
+            totals = _get(client, "/api/v1/stats/summary?range=24h").get_json()["data"][
+                "totals"
+            ]
+            listed = {
+                row["gateway_id"]
+                for row in _get(client, "/api/v1/gateways?page_size=500").get_json()[
+                    "data"
+                ]
+            }
+            assert {"!0dd00001", "!0ee00001"} <= listed
+            # All-time roster equals the collection the tile links to; the
+            # windowed count drops the gateway only heard three days ago.
+            assert totals["gateway_count_all"] == len(listed)
+            assert totals["gateway_count_24h"] == len(listed) - 1
+        finally:
+            GatewayService._cache.clear()
 
     @pytest.mark.integration
     def test_meta_envelope(self, client):

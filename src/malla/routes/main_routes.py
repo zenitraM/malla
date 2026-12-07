@@ -22,16 +22,19 @@ def dashboard():
         # Get basic dashboard stats
         stats = DashboardRepository.get_stats()
 
-        # Get gateway count from the quarter rollup (the full statistics
-        # distribution is only needed on the gateway pages).
+        # Get gateway counts from the quarter rollup (the full statistics
+        # distribution is only needed on the gateway pages). The tile shows
+        # the 24h window with the all-time roster as its hint.
         from ..services.gateway_service import GatewayService
 
         gateway_count = GatewayService.get_gateway_count(hours=24)
+        gateway_count_all = GatewayService.get_gateway_count(hours=None)
 
         return render_template(
             "dashboard.html",
             stats=stats,
             gateway_count=gateway_count,
+            gateway_count_all=gateway_count_all,
         )
     except Exception as e:
         logger.error(f"Error loading dashboard: {e}")

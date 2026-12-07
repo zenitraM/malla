@@ -306,24 +306,30 @@ class GatewayService:
         logger.info("Gateway service cache cleared")
 
     @staticmethod
-    def get_gateway_count(hours: int = 24) -> int:
+    def get_gateway_count(hours: int | None = 24) -> int:
         """Distinct gateways heard in the window, from the quarter rollup.
 
         The dashboard only needs the count. Counting the multi-gigabyte
         ``packet_history`` takes seconds; the capture-maintained bucket table
         answers it in milliseconds. Falls back to the live count when the
         rollup has no rows for the window (fresh database, or capture has not
-        backfilled yet).
+        backfilled yet). ``hours=None`` counts every retained gateway.
         """
-        cache_key = f"gateway_count_{hours}h"
+        cache_key = (
+            f"gateway_count_{hours}h" if hours is not None else "gateway_count_all"
+        )
         now = time.time()
         cached = GatewayService._cache.get(cache_key)
         if cached and now - cached[0] < GatewayService._cache_ttl_seconds:
             return cached[1]
 
-        end_time = time.time()
-        start_time = end_time - hours * 3600
-        floor = activity_rollup.bucket_start(start_time)
+        floor = (
+            None
+            if hours is None
+            else activity_rollup.bucket_start(time.time() - hours * 3600)
+        )
+        window_sql = "" if floor is None else "bucket >= ? AND "
+        window_args: tuple = () if floor is None else (floor,)
 
         count = 0
         try:
@@ -332,8 +338,8 @@ class GatewayService:
                 count = conn.execute(
                     f"SELECT COUNT(DISTINCT gateway_id) "
                     f"FROM {activity_rollup.GATEWAY_TABLE} "
-                    f"WHERE bucket >= ? AND gateway_id IS NOT NULL",
-                    (floor,),
+                    f"WHERE {window_sql}gateway_id IS NOT NULL",
+                    window_args,
                 ).fetchone()[0]
             finally:
                 conn.close()
@@ -341,13 +347,17 @@ class GatewayService:
             count = 0
 
         if not count:
+            live_sql = (
+                "SELECT COUNT(DISTINCT gateway_id) FROM packet_history "
+                "WHERE gateway_id IS NOT NULL"
+            )
+            live_args: tuple = ()
+            if floor is not None:
+                live_sql += " AND timestamp >= ?"
+                live_args = (floor,)
             conn = get_db_connection()
             try:
-                count = conn.execute(
-                    "SELECT COUNT(DISTINCT gateway_id) FROM packet_history "
-                    "WHERE gateway_id IS NOT NULL AND timestamp >= ?",
-                    (start_time,),
-                ).fetchone()[0]
+                count = conn.execute(live_sql, live_args).fetchone()[0]
             finally:
                 conn.close()
 
