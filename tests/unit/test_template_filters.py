@@ -63,7 +63,6 @@ class TestTemplateFilters:
                 "format_rssi",
                 "format_snr",
                 "format_signal",
-                "fmt_num",
                 "markdown",
             ]
 
@@ -71,14 +70,6 @@ class TestTemplateFilters:
                 assert filter_name in app.jinja_env.filters, (
                     f"Filter {filter_name} not registered"
                 )
-
-    def test_fmt_num_filter_matches_dashboard_js(self, app):
-        """The tiles' server render must equal the JS formatter's output."""
-        with app.test_request_context():
-            render = app.jinja_env.from_string("{{ v|fmt_num }}").render
-            assert render(v=0) == "0"
-            assert render(v=1234567) == "1,234,567"
-            assert render(v=-1234) == "-1,234"
 
     def test_template_rendering_with_filters(self, app):
         """Test that templates can be rendered with the filters."""

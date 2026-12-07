@@ -16,7 +16,7 @@ import threading
 import time
 from pathlib import Path
 
-from flask import Flask, jsonify, render_template_string, request
+from flask import Flask
 from werkzeug.exceptions import InternalServerError
 
 # Import application configuration loader
@@ -29,6 +29,7 @@ from .database.connection import init_database, required_tables_missing
 from .migrations import Phase, run_migrations
 from .migrations.derived import PLANNER_STATS
 from .routes import register_routes
+from .routes.boot_guidance import uninitialized_db_response
 
 # Import utility functions for template filters
 from .utils.formatting import format_node_id, format_time_ago
@@ -45,26 +46,6 @@ logging.basicConfig(
 )
 
 logger = logging.getLogger(__name__)
-
-#: Shown (plainly styled, no DB access) while the database is still
-#: uninitialized; the capture daemon or the migration CLI bootstraps it.
-_UNINITIALIZED_DB_PAGE = """<!doctype html>
-<html lang="en">
-<head><meta charset="utf-8"><title>Database not initialized</title>
-<style>
-body { font-family: system-ui, sans-serif; max-width: 42rem; margin: 4rem auto; padding: 0 1rem; color: #1f2430; }
-h1 { font-size: 1.25rem; } code, pre { background: #f2f4f8; border-radius: 4px; }
-code { padding: 0.1rem 0.35rem; } pre { padding: 0.75rem 1rem; overflow-x: auto; }
-</style></head>
-<body>
-<h1>Database not initialized</h1>
-<p>{{ message }}</p>
-<pre>malla-capture
-{{ cli_command }}</pre>
-</body>
-</html>"""
-
-_BOOTSTRAP_CLI_COMMAND = "python -m malla.migrations.cli"
 
 # One planner-stats bootstrap attempt per database path, process-wide: the
 # DERIVED migration is idempotent, but there is no reason to race it either.
@@ -346,14 +327,6 @@ def create_app(cfg: AppConfig | None = None):  # noqa: D401
         except (ValueError, TypeError):
             return str(snr)
 
-    @app.template_filter("fmt_num")
-    def fmt_num_filter(value):
-        """Thousands-grouped integer, matching the dashboard JS formatter."""
-        try:
-            return f"{int(value):,}"
-        except (TypeError, ValueError):
-            return value
-
     @app.template_filter("format_signal")
     def format_signal_filter(value, decimals=1):
         """Template filter for consistent signal value formatting with configurable decimal places."""
@@ -424,30 +397,7 @@ def create_app(cfg: AppConfig | None = None):  # noqa: D401
             if exc.__traceback__ is not None:
                 current_app.log_exception((type(exc), exc, exc.__traceback__))
             return InternalServerError()
-        message = (
-            "Database not initialized. Run the capture daemon once "
-            "(malla-capture) to bootstrap it, then retry."
-        )
-        if request.path.startswith("/api/"):
-            return (
-                jsonify(
-                    {
-                        "error": {
-                            "code": "database_not_initialized",
-                            "message": message,
-                        }
-                    }
-                ),
-                503,
-            )
-        return (
-            render_template_string(
-                _UNINITIALIZED_DB_PAGE,
-                message=message,
-                cli_command=_BOOTSTRAP_CLI_COMMAND,
-            ),
-            503,
-        )
+        return uninitialized_db_response()
 
     # Capture-less parity for the planner-stats DERIVED migration: without
     # sqlite_stat1 the planner mis-scales plans on a big database. The check

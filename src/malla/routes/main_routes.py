@@ -6,8 +6,8 @@ import logging
 
 from flask import Blueprint, render_template, request
 
-# Import from the new modular architecture
-from ..services.dashboard_summary_service import DashboardSummaryService
+from ..database.connection import required_tables_missing
+from .boot_guidance import uninitialized_db_response
 
 logger = logging.getLogger(__name__)
 main_bp = Blueprint("main", __name__)
@@ -15,22 +15,17 @@ main_bp = Blueprint("main", __name__)
 
 @main_bp.route("/")
 def dashboard():
-    """Dashboard route with network statistics.
+    """Dashboard shell; every number comes from ``/api/v1/stats/summary``.
 
-    The page renders ``DashboardSummaryService.build`` — the exact payload
-    ``GET /api/v1/stats/summary`` returns — so the first paint and every
-    auto-refresh read the same numbers (#154: the tiles used to mix a 24h
-    server render with an all-time API refresh).
+    The page reads no data at render time, so it streams immediately and the
+    API can take as long as it needs. The uninitialized-database check runs
+    up front (same catalog read the error handler does) so a capture-less
+    boot still answers with the coded 503 guidance instead of a shell that
+    would only ever show API errors.
     """
-    # No local fallback: an uninitialized database raises
-    # ``sqlite3.OperationalError`` and the app-wide handler answers with the
-    # bootstrap guidance page (503), which is what the preflight contract
-    # expects. Swallowing it here would hide that guidance behind a 500.
-    summary = DashboardSummaryService.build()
-    return render_template(
-        "dashboard.html",
-        **DashboardSummaryService.template_context(summary),
-    )
+    if required_tables_missing():
+        return uninitialized_db_response()
+    return render_template("dashboard.html")
 
 
 @main_bp.route("/map")

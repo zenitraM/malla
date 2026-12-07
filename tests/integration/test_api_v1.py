@@ -142,40 +142,37 @@ class TestApiV1Envelope:
         assert "buckets" in data["activity"]
 
     @pytest.mark.integration
-    def test_dashboard_page_renders_the_api_summary(self, client):
-        """The page and the API read one builder (#154).
+    def test_dashboard_page_is_a_shell(self, client):
+        """The page renders no numbers; the v1 summary is the only source (#154).
 
-        The dashboard's server render must carry the exact numbers the v1
-        summary returns, so the first paint and every refresh agree and a
-        tile can never flip to a different window.
+        A server render used to fill the tiles and the refresh overwrote them,
+        which is how the Gateways tile doubled. The shell must carry the
+        placeholders and no embedded summary, so there is exactly one writer.
         """
         import re
 
-        summary = _get(client, "/api/v1/stats/summary?range=24h").get_json()["data"]
         html = client.get("/").get_data(as_text=True)
-        totals = summary["totals"]
 
-        def shown(element_id):
+        for element_id in (
+            "kpi-total-nodes",
+            "kpi-active-nodes",
+            "kpi-gateways",
+            "kpi-total-messages",
+            "kpi-success-rate",
+            "kpi-protocols",
+            "kpi-gateways-hint",
+            "healthDiversityNote",
+            "healthCoverageNote",
+            "healthRecentPackets",
+            "healthAvgRssi",
+        ):
             match = re.search(rf'id="{element_id}"[^>]*>([^<]*)<', html)
             assert match, element_id
-            return match.group(1).strip()
+            assert match.group(1).strip() == "\u2014", element_id
 
-        def grouped(value):
-            return f"{int(value):,}"
-
-        assert shown("kpi-total-nodes") == grouped(totals["total_nodes"])
-        assert shown("kpi-active-nodes") == grouped(totals["active_nodes_24h"])
-        assert shown("kpi-total-messages") == grouped(totals["total_packets"])
-        assert shown("kpi-gateways") == grouped(totals["gateway_count_24h"])
-        assert shown("kpi-gateways-hint") == (
-            f"{grouped(totals['gateway_count_24h'])} in 24h"
-            f" · {grouped(totals['gateway_count_all'])} all time"
-        )
-        assert shown("healthDiversityNote") == (
-            f"{grouped(totals['gateway_count_24h'])} heard in 24h"
-            f" ({grouped(totals['gateway_count_all'])} all time)"
-            " — more sources, better reliability"
-        )
+        assert "renderedSummary" not in html
+        # The success tile's accent is applied by JS from the payload.
+        assert "kpi-success-tile" in html
 
     @pytest.mark.integration
     def test_stats_summary_gateway_counts_report_both_windows(self, client, app):

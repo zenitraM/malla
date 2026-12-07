@@ -1,14 +1,13 @@
-"""One dashboard summary, built once and shared by the page and the API.
+"""The dashboard summary payload, built once and served only by the API.
 
-The dashboard's server render (``GET /``) and ``GET /api/v1/stats/summary``
-must agree: issue #154 was the two of them deriving the gateway count from
-different windows, so the tiles doubled on the first auto-refresh. This module
-is the single place that assembles the payload; the route renders it and the
-v1 endpoint serializes it, so a number cannot drift between the two.
+``GET /api/v1/stats/summary`` is the dashboard's single data source: the page
+is a shell whose JS fills every tile from this payload on load and on each
+refresh. Issue #154 was the page's server render deriving the gateway count
+from a different window than the refresh; with one writer there is nothing to
+disagree, and the page no longer touches the database at all.
 """
 
 import logging
-import time
 from typing import Any
 
 from ..database.repositories import DashboardRepository
@@ -20,7 +19,7 @@ logger = logging.getLogger(__name__)
 
 
 class DashboardSummaryService:
-    """Assemble the dashboard payload consumed by both the page and v1."""
+    """Assemble the payload ``GET /api/v1/stats/summary`` returns."""
 
     RANGES: frozenset[str] = AnalyticsService.TIMELINE_RANGES
 
@@ -81,71 +80,3 @@ class DashboardSummaryService:
             "signal_quality": analytics.get("signal_quality", {}),
             "transport_types": analytics.get("packet_types", []),
         }
-
-    @staticmethod
-    def template_context(summary: dict[str, Any]) -> dict[str, Any]:
-        """Derive the template's display fields from one summary payload.
-
-        Formatting lives here (not in the template and not in the page's JS)
-        so the first paint and every refresh read the same numbers; the
-        template renders these strings and the JS recomputes them from the
-        identical v1 payload.
-        """
-        totals = summary["totals"]
-        seen_7d = totals.get("nodes_seen_7d") or 0
-        active_24h = totals.get("active_nodes_24h") or 0
-        coverage_pct = round(active_24h / seen_7d * 100) if seen_7d > 0 else 0
-        success_rate = totals.get("success_rate") or 0
-        gateways_24h = totals.get("gateway_count_24h") or 0
-        gateways_all = totals.get("gateway_count_all") or 0
-        return {
-            "summary": summary,
-            "totals": totals,
-            "activity_pct": coverage_pct,
-            "coverage_class": (
-                "bg-success"
-                if coverage_pct >= 70
-                else "bg-warning"
-                if coverage_pct >= 40
-                else "bg-danger"
-            ),
-            "success_bar_class": (
-                "bg-success"
-                if success_rate >= 95
-                else "bg-warning"
-                if success_rate >= 85
-                else "bg-danger"
-            ),
-            "success_accent": (
-                "accent-success"
-                if success_rate >= 95
-                else "accent-warning"
-                if success_rate >= 85
-                else "accent-danger"
-            ),
-            "gateway_diversity": (
-                min(100, gateways_24h * 10) if gateways_24h <= 10 else 100
-            ),
-            "gateways_24h": gateways_24h,
-            "gateways_all": gateways_all,
-            "gateways_hint": f"{gateways_24h} in 24h · {gateways_all} all time",
-            "gateways_note": (
-                f"{gateways_24h} heard in 24h ({gateways_all} all time)"
-                " — more sources, better reliability"
-            ),
-            "rssi_display": DashboardSummaryService._rssi_display(
-                summary.get("signal_quality", {}).get("avg_rssi")
-            ),
-            "has_packet_types": bool(summary.get("transport_types")),
-            "built_at": iso_utc(time.time()),
-        }
-
-    @staticmethod
-    def _rssi_display(rssi: Any) -> str:
-        """Same one-decimal rendering as the template's ``format_rssi``."""
-        if rssi is None:
-            return "N/A"
-        try:
-            return f"{float(rssi):.1f}"
-        except (TypeError, ValueError):
-            return str(rssi)
