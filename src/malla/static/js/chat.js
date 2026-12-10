@@ -732,8 +732,10 @@ function unwrapV1(body) {
 
     async function loadChannels() {
         try {
-            var channels = await window.MallaFilters.packetChannels();
-            channels.forEach(function (ch) {
+            var resp = await fetch('/api/chat/channels');
+            if (!resp.ok) return;
+            var data = await resp.json();
+            (data.channels || []).forEach(function (ch) {
                 var opt = document.createElement('option');
                 opt.value = ch; opt.textContent = ch;
                 channelSel.appendChild(opt);
