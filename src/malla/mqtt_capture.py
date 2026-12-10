@@ -30,8 +30,6 @@ Data Cleanup:
     The cleanup runs every hour. Set to 0 (default) to disable cleanup.
 """
 
-import base64
-import hashlib
 import logging
 import os
 import socket
@@ -41,8 +39,6 @@ import time
 from typing import Any
 
 import paho.mqtt.client as mqtt
-from cryptography.hazmat.backends import default_backend
-from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from meshtastic import (
     config_pb2,
     mesh_pb2,
@@ -57,8 +53,11 @@ from paho.mqtt.enums import CallbackAPIVersion
 # ---------------------------------------------------------------------------
 from malla.config import get_config  # Import here to avoid circular import issues
 
-from .database.connection import seed_query_planner_stats_async
-from .database.schema import ensure_startup_schema
+from . import activity_rollup, capture_rollups, capture_startup
+from .ingest_buffer import IngestBuffer
+from .utils.decryption import (
+    try_decrypt_mesh_packet as _try_decrypt_mesh_packet,
+)
 
 # Load the singleton configuration once at module import time.  This ensures the
 # capture tool honours the same YAML + optional environment override mechanism
@@ -135,333 +134,24 @@ node_cache: dict[
 cleanup_thread: threading.Thread | None = None  # Background thread for data cleanup
 stop_cleanup = threading.Event()  # Event to signal cleanup thread to stop
 
-
-# --- Decryption Functions ---
-def derive_key_from_channel_name(channel_name: str, key_base64: str) -> bytes:
-    """
-    Derive encryption key from channel name and base key.
-    This follows Meshtastic's key derivation algorithm.
-    """
-    try:
-        # Decode the base key from base64
-        key_bytes = base64.b64decode(key_base64)
-
-        # If channel name is provided, derive key using SHA256
-        if channel_name and channel_name != "":
-            # Convert channel name to bytes
-            channel_bytes = channel_name.encode("utf-8")
-            # Create SHA256 hash of base key + channel name
-            hasher = hashlib.sha256()
-            hasher.update(key_bytes)
-            hasher.update(channel_bytes)
-            derived_key = hasher.digest()
-            return derived_key
-        else:
-            # For primary channel, use the key as-is (should already be 32 bytes for AES256)
-            return key_bytes
-    except Exception as e:
-        logging.warning(f"Error deriving key: {e}")
-        return b"\x00" * 32  # Return null key on error
+# Packets received between the MQTT connect and the end of the write-locking
+# migrations queue here instead of being dropped (see on_message).
+ingest_buffer = IngestBuffer()
 
 
-def decrypt_packet(
-    encrypted_payload: bytes, packet_id: int, sender_id: int, key: bytes
-) -> bytes:
-    """
-    Decrypt a Meshtastic packet using AES256-CTR.
-
-    Args:
-        encrypted_payload: The encrypted payload bytes
-        packet_id: The packet ID for nonce construction
-        sender_id: The sender node ID for nonce construction
-        key: The encryption key (32 bytes for AES256)
-
-    Returns:
-        Decrypted payload bytes or empty bytes if decryption fails
-    """
-    try:
-        if len(encrypted_payload) == 0:
-            logging.debug("Empty encrypted payload, nothing to decrypt")
-            return b""
-
-        # Construct nonce: packet_id (8 bytes) + sender_id (8 bytes) = 16 bytes
-        packet_id_bytes = packet_id.to_bytes(8, byteorder="little")
-        sender_id_bytes = sender_id.to_bytes(8, byteorder="little")
-        nonce = packet_id_bytes + sender_id_bytes
-
-        if len(nonce) != 16:
-            logging.warning(f"Invalid nonce length: {len(nonce)}, expected 16 bytes")
-            return b""
-
-        # Create AES-CTR cipher
-        cipher = Cipher(
-            algorithms.AES(key), modes.CTR(nonce), backend=default_backend()
-        )
-        decryptor = cipher.decryptor()
-
-        # Decrypt the payload
-        decrypted = decryptor.update(encrypted_payload) + decryptor.finalize()
-
-        logging.debug(
-            f"Successfully decrypted {len(encrypted_payload)} bytes to {len(decrypted)} bytes"
-        )
-        return decrypted
-
-    except Exception as e:
-        logging.warning(f"Decryption failed: {e}")
-        return b""
-
-
+# --- Decryption ---
 def try_decrypt_mesh_packet(
-    mesh_packet: Any, channel_name: str = "", keys_base64: list[str] | None = None
+    mesh_packet: Any,
+    channel_name: str = "",
+    keys_base64: list[str] | None = None,
+    info: dict[str, Any] | None = None,
 ) -> bool:
-    """
-    Try to decrypt an encrypted MeshPacket and update it with decoded content.
-
-    Attempts decryption with each key in the provided list until successful.
-
-    Args:
-        mesh_packet: The MeshPacket protobuf object
-        channel_name: Channel name for key derivation (empty for primary channel)
-        keys_base64: List of base64-encoded encryption keys to try (uses DECRYPTION_KEYS if None)
-
-    Returns:
-        bool: True if decryption was successful and packet was updated
-    """
-    try:
-        # Check if packet already has decoded data
-        if (
-            hasattr(mesh_packet, "decoded")
-            and mesh_packet.decoded.portnum != portnums_pb2.PortNum.UNKNOWN_APP
-        ):
-            logging.debug("Packet already decoded successfully")
-            return False
-
-        # Check if packet has encrypted data
-        if not hasattr(mesh_packet, "encrypted") or not mesh_packet.encrypted:
-            logging.debug("No encrypted payload found in packet")
-            return False
-
-        encrypted_payload = mesh_packet.encrypted
-        packet_id = mesh_packet.id
-        sender_id = getattr(mesh_packet, "from")  # 'from' is a Python keyword
-
-        logging.debug(
-            f"Attempting to decrypt packet {packet_id} from {sender_id}, encrypted payload: {len(encrypted_payload)} bytes"
-        )
-
-        # Use provided keys or fall back to global DECRYPTION_KEYS
-        keys_to_try = keys_base64 if keys_base64 is not None else DECRYPTION_KEYS
-
-        if not keys_to_try:
-            logging.debug("No decryption keys configured")
-            return False
-
-        # Try each key until one works
-        for key_index, key_base64 in enumerate(keys_to_try):
-            logging.debug(f"Trying decryption key {key_index + 1}/{len(keys_to_try)}")
-
-            # Derive the decryption key
-            key = derive_key_from_channel_name(channel_name, key_base64)
-
-            # Decrypt the payload
-            decrypted_payload = decrypt_packet(
-                encrypted_payload, packet_id, sender_id, key
-            )
-
-            if not decrypted_payload:
-                logging.debug(
-                    f"Decryption with key {key_index + 1} returned empty payload"
-                )
-                continue
-
-            # Try to parse the decrypted payload as a Data protobuf
-            try:
-                decoded_data = mesh_pb2.Data()
-                decoded_data.ParseFromString(decrypted_payload)
-
-                # Validate that we got a valid portnum (not UNKNOWN_APP)
-                if decoded_data.portnum == portnums_pb2.PortNum.UNKNOWN_APP:
-                    logging.debug(
-                        f"Key {key_index + 1} produced UNKNOWN_APP portnum, trying next key"
-                    )
-                    continue
-
-                # Update the mesh packet with decoded data
-                mesh_packet.decoded.CopyFrom(decoded_data)
-
-                logging.info(
-                    f"✅ Successfully decrypted packet {packet_id} from {sender_id} with key {key_index + 1}/{len(keys_to_try)}: {portnums_pb2.PortNum.Name(decoded_data.portnum)}"
-                )
-                return True
-
-            except Exception as parse_error:
-                logging.debug(
-                    f"Failed to parse decrypted payload with key {key_index + 1} as Data protobuf: {parse_error}"
-                )
-                continue
-
-        logging.debug(
-            f"Failed to decrypt packet with any of the {len(keys_to_try)} provided keys"
-        )
-        return False
-
-    except Exception as e:
-        logging.warning(f"Error in try_decrypt_mesh_packet: {e}")
-        return False
-
-
-# --- Database Functions ---
-def init_database() -> None:
-    """Initialize SQLite database with required tables."""
-    init_start = time.time()
-    conn = sqlite3.connect(DATABASE_FILE, timeout=30.0)
-    conn.row_factory = sqlite3.Row
-    cursor = conn.cursor()
-
-    # Configure SQLite for better concurrency and large-database performance.
-    # cache_size is negative so SQLite reads it as KiB (64 MiB) rather than a
-    # page count. mmap is intentionally left off: with continuous writes,
-    # memory-mapped readers can report "database disk image is malformed"
-    # during WAL checkpoints.
-    cursor.execute("PRAGMA journal_mode=WAL")
-    cursor.execute("PRAGMA synchronous=NORMAL")
-    cursor.execute("PRAGMA busy_timeout=30000")
-    cursor.execute("PRAGMA foreign_keys=ON")
-    cursor.execute("PRAGMA cache_size=-65536")  # 64 MiB (negative => KiB)
-    cursor.execute("PRAGMA temp_store=MEMORY")
-    cursor.execute("PRAGMA analysis_limit=1000")  # bound ANALYZE / optimize work
-
-    # Table for packet history
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS packet_history (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            timestamp REAL NOT NULL,
-            topic TEXT NOT NULL,
-            from_node_id INTEGER,
-            to_node_id INTEGER,
-            portnum INTEGER,
-            portnum_name TEXT,
-            gateway_id TEXT,
-            channel_id TEXT,
-            mesh_packet_id INTEGER,
-            rssi INTEGER,
-            snr REAL,
-            hop_limit INTEGER,
-            hop_start INTEGER,
-            payload_length INTEGER,
-            raw_payload BLOB,
-            processed_successfully BOOLEAN DEFAULT TRUE,
-            message_type TEXT,
-            raw_service_envelope BLOB,
-            parsing_error TEXT
-        )
-    """)
-
-    cursor.execute("PRAGMA table_info(packet_history)")
-    packet_history_columns = {row[1] for row in cursor.fetchall()}
-
-    # Add mesh_packet_id column if it doesn't exist (for existing databases)
-    if "mesh_packet_id" not in packet_history_columns:
-        cursor.execute("ALTER TABLE packet_history ADD COLUMN mesh_packet_id INTEGER")
-        logging.info("Added mesh_packet_id column to packet_history table")
-        packet_history_columns.add("mesh_packet_id")
-
-    # Add new MeshPacket fields if they don't exist (for existing databases)
-    new_columns = [
-        ("via_mqtt", "BOOLEAN"),
-        ("want_ack", "BOOLEAN"),
-        ("priority", "INTEGER"),
-        ("delayed", "INTEGER"),
-        ("channel_index", "INTEGER"),
-        ("rx_time", "INTEGER"),
-        ("pki_encrypted", "BOOLEAN"),
-        ("next_hop", "INTEGER"),
-        ("relay_node", "INTEGER"),
-        ("tx_after", "INTEGER"),
-        ("message_type", "TEXT"),
-        ("raw_service_envelope", "BLOB"),
-        ("parsing_error", "TEXT"),
-    ]
-
-    for column_name, column_type in new_columns:
-        if column_name not in packet_history_columns:
-            cursor.execute(
-                f"ALTER TABLE packet_history ADD COLUMN {column_name} {column_type}"
-            )
-            logging.info(f"Added {column_name} column to packet_history table")
-            packet_history_columns.add(column_name)
-
-    # Table for node information cache
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS node_info (
-            node_id INTEGER PRIMARY KEY,
-            hex_id TEXT,
-            long_name TEXT,
-            short_name TEXT,
-            hw_model TEXT,
-            role TEXT,
-            primary_channel TEXT,
-            is_licensed BOOLEAN,
-            mac_address TEXT,
-            first_seen REAL NOT NULL,
-            last_updated REAL NOT NULL
-        )
-    """)
-
-    ensure_startup_schema(cursor, drop_legacy_indexes=True)
-
-    # Backfill primary_channel only when there are actually missing values.
-    try:
-        cursor.execute(
-            "SELECT COUNT(*) FROM node_info WHERE primary_channel IS NULL OR primary_channel = ''"
-        )
-        missing_primary_channel_count = cursor.fetchone()[0]
-        if missing_primary_channel_count > 0:
-            cursor.execute(
-                """
-                UPDATE node_info
-                SET primary_channel = (
-                    SELECT ph.channel_id
-                    FROM packet_history ph
-                    WHERE ph.from_node_id = node_info.node_id
-                      AND ph.portnum_name = 'NODEINFO_APP'
-                      AND ph.channel_id IS NOT NULL AND ph.channel_id != ''
-                    ORDER BY ph.timestamp DESC
-                    LIMIT 1
-                )
-                WHERE (primary_channel IS NULL OR primary_channel = '')
-                  AND EXISTS (
-                    SELECT 1
-                    FROM packet_history ph
-                    WHERE ph.from_node_id = node_info.node_id
-                      AND ph.portnum_name = 'NODEINFO_APP'
-                      AND ph.channel_id IS NOT NULL AND ph.channel_id != ''
-                  )
-            """
-            )
-            logging.info(
-                "Backfilled primary_channel values for %s nodes",
-                cursor.rowcount,
-            )
-        else:
-            logging.debug("primary_channel backfill not needed")
-    except Exception as e:
-        logging.warning(f"Could not backfill primary_channel column: {e}")
-
-    conn.commit()
-    conn.close()
-
-    # Seed query-planner statistics on first run so the planner picks
-    # index-based plans instead of full scans on a large packet_history. Runs in
-    # a background thread so a cold ANALYZE (~100s on a multi-GB DB) does not
-    # delay packet ingestion or hold the write lock.
-    seed_query_planner_stats_async(DATABASE_FILE)
-
-    logging.info(
-        "Database initialized: %s (%.3fs)",
-        DATABASE_FILE,
-        time.time() - init_start,
+    """Decrypt with the configured keys, falling back to global DECRYPTION_KEYS."""
+    return _try_decrypt_mesh_packet(
+        mesh_packet,
+        channel_name=channel_name,
+        keys_base64=DECRYPTION_KEYS if keys_base64 is None else keys_base64,
+        info=info,
     )
 
 
@@ -839,7 +529,10 @@ def log_packet_to_database(
     want_ack = getattr(mesh_packet, "want_ack", None) if mesh_packet else None
     priority = getattr(mesh_packet, "priority", None) if mesh_packet else None
     delayed = getattr(mesh_packet, "delayed", None) if mesh_packet else None
-    channel_index = getattr(mesh_packet, "channel_index", None) if mesh_packet else None
+    # MeshPacket.channel is a local channel index only for plaintext packets;
+    # encrypted MQTT packets carry a channel hash there, not an index, so we
+    # leave the sender-local channel_index unset.
+    channel_index = None
     rx_time = getattr(mesh_packet, "rx_time", None) if mesh_packet else None
     pki_encrypted = getattr(mesh_packet, "pki_encrypted", None) if mesh_packet else None
     next_hop = getattr(mesh_packet, "next_hop", None) if mesh_packet else None
@@ -943,10 +636,22 @@ def cleanup_old_data() -> None:
 
     with db_lock:
         conn = sqlite3.connect(DATABASE_FILE, timeout=30.0)
+        # The DELETE over a multi-GB table competes with ingest and both
+        # rollup refreshers; without an explicit busy_timeout the cleanup's
+        # first BEGIN IMMEDIATE during a refresh chunk fails instantly instead
+        # of waiting its turn (the 30 s connect timeout does not cover
+        # statements issued later on the connection).
+        conn.execute("PRAGMA busy_timeout=30000")
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
 
         try:
+            # Lockstep rollup prune: the rollup window shrinks with the packet
+            # history in the SAME transaction, so readers never see a rollup
+            # row whose source packets are already gone. Buckets containing
+            # the cutoff are kept (same rule as the activity rollup prune).
+            capture_rollups.prune_before(conn, cutoff_time)
+
             # Delete old packet history records
             cursor.execute(
                 "DELETE FROM packet_history WHERE timestamp < ?", (cutoff_time,)
@@ -969,11 +674,19 @@ def cleanup_old_data() -> None:
             )
             nodes_deleted = cursor.rowcount
 
+            # Keep the quarter-hour activity buckets in sync with the packets
+            # just deleted, so the timeline never shows days whose source rows
+            # are gone.
+            buckets_deleted = activity_rollup.prune_before(
+                cursor.connection, cutoff_time
+            )
+
             conn.commit()
 
-            if packets_deleted > 0 or nodes_deleted > 0:
+            if packets_deleted > 0 or nodes_deleted > 0 or buckets_deleted > 0:
                 logging.info(
-                    f"🧹 Cleaned up {packets_deleted} old packets and {nodes_deleted} unused nodes "
+                    f"🧹 Cleaned up {packets_deleted} old packets, {nodes_deleted} unused nodes "
+                    f"and {buckets_deleted} activity bucket rows "
                     f"older than {DATA_RETENTION_HOURS} hours"
                 )
             else:
@@ -1096,31 +809,35 @@ def on_connect(
             logging.error("Connection refused: Unknown reason.")
 
 
-def on_message(client: mqtt.Client, userdata: Any, msg: mqtt.MQTTMessage) -> None:
-    """Callback for when a PUBLISH message is received from the server."""
-    # msg.topic is attacker-influenced; sanitise before it ever hits a log line.
-    safe_topic = _sanitize_for_log(msg.topic)
-    logging.debug(f"Received message on topic {safe_topic}: {len(msg.payload)} bytes")
+def process_message(topic: str, payload: bytes) -> None:
+    """Parse and store one MQTT PUBLISH.
+
+    Kept separate from :func:`on_message` so packets buffered during startup
+    migrations are replayed through exactly the same path as live ones.
+    """
+    # topic is attacker-influenced; sanitise before it ever hits a log line.
+    safe_topic = _sanitize_for_log(topic)
+    logging.debug(f"Received message on topic {safe_topic}: {len(payload)} bytes")
 
     # Reject oversized payloads before parsing or storing anything. A publisher
     # on the public broker must not be able to convert one PUBLISH into an
     # arbitrarily large protobuf parse and a durable DB blob (CWE-400/770).
-    if len(msg.payload) > MAX_MQTT_PAYLOAD_BYTES:
+    if len(payload) > MAX_MQTT_PAYLOAD_BYTES:
         logging.warning(
             f"Dropping oversized MQTT payload on topic {safe_topic}: "
-            f"{len(msg.payload)} bytes > {MAX_MQTT_PAYLOAD_BYTES} limit"
+            f"{len(payload)} bytes > {MAX_MQTT_PAYLOAD_BYTES} limit"
         )
         return
 
     # Skip JSON messages - we only want protobuf messages
-    if "/json/" in msg.topic:
+    if "/json/" in topic:
         logging.debug(f"Skipping JSON message on topic {safe_topic}")
         return
 
     logging.debug(f"Processing protobuf message on topic {safe_topic}")
 
     # Always store the raw message data first, regardless of parsing success
-    raw_service_envelope_data = msg.payload
+    raw_service_envelope_data = payload
     service_envelope = None
     mesh_packet = None
     processed_successfully = False
@@ -1130,7 +847,7 @@ def on_message(client: mqtt.Client, userdata: Any, msg: mqtt.MQTTMessage) -> Non
     message_type = None
     topic_parts = []
     try:
-        topic_parts = msg.topic.split("/")
+        topic_parts = topic.split("/")
         if len(topic_parts) >= 4:
             message_type = topic_parts[3]  # Should be 'e', 'c', 'p', etc.
             logging.debug(f"Message type from topic: {_sanitize_for_log(message_type)}")
@@ -1140,7 +857,7 @@ def on_message(client: mqtt.Client, userdata: Any, msg: mqtt.MQTTMessage) -> Non
     try:
         # Attempt to parse the ServiceEnvelope
         service_envelope = mqtt_pb2.ServiceEnvelope()
-        service_envelope.ParseFromString(msg.payload)
+        service_envelope.ParseFromString(payload)
         mesh_packet = service_envelope.packet
 
         from_node_id_numeric = getattr(mesh_packet, "from")
@@ -1398,19 +1115,19 @@ def on_message(client: mqtt.Client, userdata: Any, msg: mqtt.MQTTMessage) -> Non
     except UnicodeDecodeError as e:
         parsing_error = f"Unicode decode error: {str(e)}"
         logging.warning(
-            f"Could not decode payload as UTF-8 on topic {_sanitize_for_log(msg.topic)}: {e}"
+            f"Could not decode payload as UTF-8 on topic {_sanitize_for_log(topic)}: {e}"
         )
     except Exception as e:
         parsing_error = f"Parsing error: {str(e)}"
         logging.error(
-            f"Error processing MQTT protobuf message on topic {_sanitize_for_log(msg.topic)}: {e}"
+            f"Error processing MQTT protobuf message on topic {_sanitize_for_log(topic)}: {e}"
         )
-        logging.debug(f"Raw payload length: {len(msg.payload)} bytes")
+        logging.debug(f"Raw payload length: {len(payload)} bytes")
 
     # Always log packet to database, regardless of parsing success
     try:
         log_packet_to_database(
-            msg.topic,
+            topic,
             service_envelope,
             mesh_packet,
             processed_successfully,
@@ -1432,6 +1149,24 @@ def on_message(client: mqtt.Client, userdata: Any, msg: mqtt.MQTTMessage) -> Non
             logging.debug(
                 f"📦 Processed message type: {_sanitize_for_log(message_type)}"
             )
+
+
+def on_message(client: mqtt.Client, userdata: Any, msg: mqtt.MQTTMessage) -> None:
+    """Callback for when a PUBLISH message is received from the server.
+
+    While the daemon is still bringing the database up to date (write-locking
+    migrations), payloads are queued in memory instead of being dropped; the
+    main thread replays them once the database is ready.
+    """
+    # Reject oversized payloads before they enter the startup buffer. The
+    # buffer bounds entry count, not bytes, so checking only at drain time
+    # would let a publisher fill memory with a few huge PUBLISHes.
+    if len(msg.payload) > MAX_MQTT_PAYLOAD_BYTES:
+        process_message(msg.topic, msg.payload)
+        return
+    if ingest_buffer.append(msg.topic, msg.payload):
+        return
+    process_message(msg.topic, msg.payload)
 
 
 def on_disconnect(
@@ -1489,7 +1224,15 @@ def main() -> None:
     # Initialize database and load node cache
     logging.info("Initializing database...")
     startup_step_start = time.time()
-    init_database()
+    try:
+        capture_startup.init_database(DATABASE_FILE, lock=db_lock)
+    except (TimeoutError, sqlite3.OperationalError) as exc:
+        logging.error("Database schema migration failed: %s", exc)
+        logging.error(
+            "Another process may be migrating this database. Retry after it "
+            "finishes, or run 'malla-migrate' to see the pending work."
+        )
+        raise SystemExit(2) from exc
     logging.info(
         "Database initialization step finished in %.3fs",
         time.time() - startup_step_start,
@@ -1499,6 +1242,11 @@ def main() -> None:
     logging.info(
         "Node cache load step finished in %.3fs", time.time() - startup_step_start
     )
+
+    # From here on packets are queued in memory until the database is fully
+    # migrated, so the broker never sees a slow consumer and nothing published
+    # during the write-locking migrations is lost.
+    ingest_buffer.start()
 
     # Initialize MQTT Client
     mqtt_client = mqtt.Client(
@@ -1539,7 +1287,35 @@ def main() -> None:
 
     # Start the MQTT client loop
     mqtt_client.loop_start()
-    logging.info("MQTT client loop started. Capturing packets to SQLite database...")
+    logging.info("MQTT client loop started; packets are buffered while migrations run")
+
+    # Write-locking migrations (index builds) and their siblings need no
+    # concurrent writers; packets received meanwhile sit in ingest_buffer.
+    migrations_started = time.time()
+    try:
+        capture_startup.run_write_locking_migrations(DATABASE_FILE, lock=db_lock)
+    except (TimeoutError, sqlite3.OperationalError) as exc:
+        logging.error("Write-locking database migration failed: %s", exc)
+        logging.error(
+            "Another process may be migrating this database. Retry after it "
+            "finishes, or run 'malla-migrate' to see the pending work."
+        )
+        raise SystemExit(2) from exc
+    drained = ingest_buffer.drain(process_message)
+    logging.info(
+        "Startup migrations finished in %.3fs; processed %s buffered packets",
+        time.time() - migrations_started,
+        drained,
+    )
+    if ingest_buffer.dropped:
+        logging.error(
+            "%s packets were dropped: need a larger ingest buffer or faster migrations",
+            ingest_buffer.dropped,
+        )
+
+    # DERIVED migrations only touch stored rows, so they run in the background
+    # while packets are ingested normally from here on.
+    capture_startup.start_background_migrations(DATABASE_FILE)
 
     # Print initial statistics
     stats = get_node_statistics()
@@ -1564,6 +1340,56 @@ def main() -> None:
             logging.info(
                 f"Stats: {stats['total_nodes']} nodes, {stats['total_packets']} packets, {stats['active_nodes_24h']} active (24h)"
             )
+
+            # Buckets complete every 15 minutes; normally this is one MAX() on
+            # a small table and returns immediately.
+            try:
+                built = capture_startup.refresh_activity_buckets(
+                    DATABASE_FILE, lock=db_lock
+                )
+                if built:
+                    logging.debug("Built %s activity bucket rows", built)
+            except Exception as exc:  # noqa: BLE001 - never break the loop
+                logging.warning("Activity bucket refresh failed: %s", exc)
+
+            # A long WAL forces long checkpoints, and a long checkpoint is the
+            # window in which a fresh reader in the web workers can observe a
+            # transiently inconsistent WAL-index ("malformed" false positive).
+            # Checkpointing every minute keeps each pass short. PASSIVE never
+            # blocks writers; readers that race it simply see the pre-checkpoint
+            # frame layout and retry their shm read on the next connection.
+            try:
+                with db_lock:
+                    ckpt_conn = sqlite3.connect(DATABASE_FILE, timeout=5.0)
+                    try:
+                        ckpt_conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                    finally:
+                        ckpt_conn.close()
+            except sqlite3.Error as exc:
+                logging.debug("WAL checkpoint skipped: %s", exc)
+
+            # Retry DERIVED migrations that failed at boot (a killed ANALYZE, a
+            # busy database): the pending checks are cheap, and without this
+            # slot a boot-time failure would warn once and never re-run.
+            capture_startup.retry_derived_migrations(DATABASE_FILE)
+
+            # Periodic rollup refresh, on the same 60s cadence as the stats
+            # line. The capture daemon is the primary rollup refresher; the
+            # web app additionally runs a budgeted boot chunk plus its own
+            # low-priority refresher - dual runners are safe because every
+            # rollup write is idempotent on its natural keys.
+            if capture_rollups.refresh_enabled():
+                try:
+                    rollup_conn = sqlite3.connect(DATABASE_FILE, timeout=60.0)
+                    rollup_conn.execute("PRAGMA busy_timeout=30000")
+                    try:
+                        rollup_stats = capture_rollups.refresh(rollup_conn)
+                        if any(rollup_stats.values()):
+                            logging.debug("Rollup refresh: %s", rollup_stats)
+                    finally:
+                        rollup_conn.close()
+                except Exception as rollup_exc:  # noqa: BLE001
+                    logging.warning("Rollup refresh failed: %s", rollup_exc)
 
             # Periodically refresh query-planner statistics so the planner keeps
             # choosing index-based plans as packet_history grows. PRAGMA optimize

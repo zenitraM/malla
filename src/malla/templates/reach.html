@@ -1,0 +1,659 @@
+{% extends "base.html" %}
+{% from "macros.html" import node_link %}
+
+{% block title %}Reach — {{ node.node_name }}{% endblock %}
+
+{% block extra_css %}
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+<style>
+    .reach-grid { display: grid; grid-template-columns: 3fr 2fr; gap: 16px; }
+    @media (max-width: 900px) {
+        .reach-grid { grid-template-columns: 1fr; }
+    }
+    #reachMapCard .card-body { padding: 0; }
+    #reachMap { height: 420px; border-radius: 0 0 var(--bs-border-radius) var(--bs-border-radius); }
+    .gw-scroll { max-height: 420px; overflow-y: auto; border: 1px solid var(--bs-border-color); border-radius: 6px; }
+    .gw-scroll thead th { position: sticky; top: 0; background: var(--bs-body-bg); z-index: 1; }
+    .gw-scroll th[data-sort] { cursor: pointer; user-select: none; }
+    .gw-scroll th[data-sort]:hover, .gw-scroll th.sort-active { color: var(--bs-primary); }
+    .gw-table td, .gw-table th { font-size: 13px; padding: 3px 10px; white-space: nowrap; }
+    @media (max-width: 700px) {
+        .gw-table .col-snr, .gw-table .col-last { display: none; }
+        .gw-table td, .gw-table th { padding: 3px 6px; font-size: 12px; }
+    }
+    .reach-mono { font-variant-numeric: tabular-nums; }
+    .hop-bar {
+        display: inline-block;
+        height: 8px;
+        border-radius: 3px;
+        vertical-align: middle;
+    }
+    #reachMap.reach-map-full { height: calc(100vh - 120px); }
+    @media (max-width: 900px) { #reachMap { height: 320px; } }
+    .reach-marker-tip {
+        background: transparent; border: none; box-shadow: none; padding: 0;
+    }
+    .reach-marker-tip .num {
+        background: var(--malla-surface, var(--bs-body-bg));
+        border: 1px solid var(--malla-border, var(--bs-border-color));
+        border-radius: var(--malla-radius-sm, 3px);
+        padding: 2px 5px;
+        font-size: 13px;
+        font-weight: 700;
+        color: var(--malla-text, var(--bs-body-color));
+        box-shadow: var(--malla-shadow-xs, var(--bs-box-shadow-sm));
+        font-variant-numeric: tabular-nums;
+    }
+    .reach-marker-tip::before { display: none; }
+    .reach-map-legend {
+        background: var(--bs-body-bg);
+        border: 1px solid var(--bs-border-color);
+        padding: 6px 10px;
+        border-radius: 6px;
+        font-size: 11px;
+        color: var(--bs-body-color);
+        box-shadow: var(--bs-box-shadow-sm);
+    }
+    .reach-map-legend b { color: var(--bs-body-color); }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="container mt-4">
+    <div class="node-hero">
+    <nav aria-label="breadcrumb">
+        <ol class="breadcrumb small mb-2">
+            <li class="breadcrumb-item"><a href="/">Home</a></li>
+            <li class="breadcrumb-item"><a href="/nodes">Nodes</a></li>
+            <li class="breadcrumb-item"><a href="{{ url_for('node.node_detail', node_id=node.node_id) }}">{{ node.node_name }}</a></li>
+            <li class="breadcrumb-item active" aria-current="page">Reach</li>
+        </ol>
+    </nav>
+    <div class="d-flex flex-wrap align-items-center justify-content-between gap-3">
+        <h1 class="hero-title mb-0">
+            <span class="stat-icon position-static" aria-hidden="true"><i class="bi bi-broadcast-pin"></i></span>
+            Node reach — {{ node.node_name }}
+        </h1>
+        <div class="btn-group btn-group-sm" role="group" aria-label="Window">
+        {% set max_days = reach.retention_days or 30 %}
+        {% for d in (1, 7, 14, 30) %}
+        {% if d <= max_days %}
+        <a class="btn {% if d == days %}btn-primary{% else %}btn-outline-secondary{% endif %}" data-days="{{ d }}"
+           href="{{ url_for('node.node_reach', node_id=node.node_id, days=d) }}">{{ d }}d</a>
+        {% endif %}
+        {% endfor %}
+        </div>
+    </div>
+<p class="text-secondary small">Each transmitted packet is counted by how many different gateways heard it. The thresholds on this page are derived from this node's own reach distribution (quartiles), so they adapt to how well the node is heard.</p>
+    </div>
+
+{% if reach.total_packets == 0 %}
+<div class="alert alert-secondary">No reachable transmissions from this node in the last {{ reach.window_days }} days.</div>
+{% else %}
+
+<div class="row g-3 mb-4">
+    <div class="col-6 col-md-3">
+        <div class="stat-tile h-100">
+            <span class="stat-icon" aria-hidden="true"><i class="bi bi-envelope-paper"></i></span>
+            <div class="stat-label">Packets analysed</div>
+            <div class="stat-value">{{ reach.total_packets }}</div>
+        </div>
+    </div>
+    <div class="col-6 col-md-3">
+        <div class="stat-tile h-100">
+            <span class="stat-icon" aria-hidden="true"><i class="bi bi-router"></i></span>
+            <div class="stat-label">Distinct gateways</div>
+            <div class="stat-value">{{ reach.unique_gateways }}</div>
+        </div>
+    </div>
+    <div class="col-6 col-md-3">
+        <div class="stat-tile h-100">
+            <span class="stat-icon" aria-hidden="true"><i class="bi bi-reception-4"></i></span>
+            <div class="stat-label">Median audience / packet</div>
+            <div class="stat-value">{{ reach.median_reach }}<span class="stat-hint d-inline ms-1">gw</span></div>
+        </div>
+    </div>
+    <div class="col-6 col-md-3">
+        <div class="stat-tile h-100">
+            <span class="stat-icon" aria-hidden="true"><i class="bi bi-people"></i></span>
+            <div class="stat-label">Heard by ≥ {{ reach.robust_threshold }} gw (Q1)</div>
+            <div class="stat-value">{{ reach.robust_pct }}%</div>
+        </div>
+    </div>
+</div>
+
+<div class="row g-3 mb-4">
+    <div class="col-6 col-md-3">
+        <div class="stat-tile h-100">
+            <span class="stat-icon" aria-hidden="true"><i class="bi bi-graph-up-arrow"></i></span>
+            <div class="stat-label">Best day (median)</div>
+            <div class="stat-value">{{ reach.best_day.median_reach|int }}<span class="stat-hint d-inline ms-1">gw</span></div>
+        </div>
+    </div>
+    <div class="col-6 col-md-3">
+        <div class="stat-tile h-100">
+            <span class="stat-icon" aria-hidden="true"><i class="bi bi-graph-down-arrow"></i></span>
+            <div class="stat-label">Worst day (median)</div>
+            <div class="stat-value">{{ reach.worst_day.median_reach|int }}<span class="stat-hint d-inline ms-1">gw</span></div>
+        </div>
+    </div>
+    {% set direct_pct = (reach.hops | selectattr('hops', 'le', 1) | map(attribute='pct') | sum) | round(1) %}
+    <div class="col-6 col-md-3">
+        <div class="stat-tile h-100">
+            <span class="stat-icon" aria-hidden="true"><i class="bi bi-broadcast-pin"></i></span>
+            <div class="stat-label">Direct receptions (0–1 hop)</div>
+            <div class="stat-value">{{ direct_pct }}%</div>
+        </div>
+    </div>
+    {% set without_dist = reach.gateways | selectattr('distance_km', 'none') | list | length %}
+    <div class="col-6 col-md-3">
+        <div class="stat-tile h-100">
+            <span class="stat-icon" aria-hidden="true"><i class="bi bi-geo-alt"></i></span>
+            <div class="stat-label">Listeners with known distance</div>
+            <div class="stat-value">{{ (reach.gateways | length - without_dist) }}<span class="stat-hint d-inline ms-1">of {{ reach.gateways | length }}</span></div>
+        </div>
+    </div>
+</div>
+    <div class="card mb-4">
+        
+    <div class="card-header"><h2 class="h5 mb-0"><i class="bi bi-people"></i> Who hears this node <span class="badge bg-secondary">{{ reach.gateways | length }}</span></h2></div>
+    <div class="card-body">
+    <p class="text-secondary small">Every gateway that heard this node, by share of packets heard, with average hop depth and signal quality. Hover a name for node details; click the packet count to open those packets filtered by this sender and gateway.</p>
+        <div class="gw-scroll">
+        <table class="table table-sm gw-table" id="gwTable">
+            <thead><tr>
+                <th data-sort="name">Gateway</th>
+                <th data-sort="pct" data-dir="desc">Heard</th>
+                <th></th>
+                <th data-sort="distance_km">Dist</th>
+                <th data-sort="avg_hops">Hops</th>
+                <th title="Likely last-hop relay: nodes this gateway receives directly whose node-id last byte matches the relay byte on these packets">Relay?</th>
+                <th data-sort="avg_snr" class="col-snr">SNR</th>
+                <th data-sort="last_heard" class="col-last">Last</th>
+            </tr></thead>
+            <tbody>
+                {% for gw in reach.gateways %}
+                <tr data-pct="{{ gw.pct }}" data-avg_hops="{{ gw.avg_hops if gw.avg_hops is not none else 99 }}"
+                    data-avg_snr="{{ gw.avg_snr if gw.avg_snr is not none else -999 }}"
+                    data-distance_km="{{ gw.distance_km if gw.distance_km is not none else 99999 }}"
+                    data-last_heard="{{ gw.last_heard or 0 }}" data-name="{{ (gw.name or gw.gateway_id) | lower }}">
+                    <td>{{ node_link(gw.gateway_id, node_name=gw.name) }}</td>
+                    <td class="reach-mono text-nowrap">
+                        <a href="/packets?from_node={{ node.node_id }}&gateway_id={{ gw.gateway_id }}"
+                           class="text-decoration-none" title="Packets from {{ node.node_name }} heard by this gateway">
+                            {{ gw.pct }}% <span class="text-secondary">({{ gw.heard }})</span>
+                        </a>
+                    </td>
+                    <td style="min-width:80px"><span class="hop-bar bg-primary" style="width: {{ [gw.pct / 2, 100] | min }}px"></span></td>
+                    <td class="reach-mono">{{ (gw.distance_km ~ ' km') if gw.distance_km is not none else '—' }}</td>
+                    <td class="reach-mono">{{ gw.avg_hops if gw.avg_hops is not none else '—' }}</td>
+                    <td class="small">
+                        {% if gw.relay_candidates %}
+                            {%- for c in gw.relay_candidates %}{% if not loop.first %}, {% endif %}<a href="/node/{{ c.node_id }}" class="text-decoration-none" title="{{ c.node_name }} ({{ c.obs }} packet{{ 's' if c.obs != 1 }} via this relay byte)">{{ c.short_name }}</a>{% endfor -%}
+                        {% else %}—{% endif %}
+                    </td>
+                    <td class="reach-mono col-snr">{{ (gw.avg_snr ~ ' dB') if gw.avg_snr is not none else '—' }}</td>
+                    <td class="reach-mono text-nowrap small text-secondary col-last">{{ gw.last_heard_label }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+        </div>
+    </div>
+    </div>
+
+{% set has_map = reach.node_position or reach.gateways | selectattr('lat', 'ne', none) | list | length > 0 %}
+{% if has_map %}
+<div class="card mb-4" id="reachMapCard" style="position: relative;">
+    
+    <div class="card-header"><h2 class="h5 mb-0"><i class="bi bi-map"></i> Reach map</h2></div>
+    <div class="card-body">
+    <p class="text-secondary small">Bubble size: share of this node's packets the gateway hears. Colour: hop depth (green = direct, red = deep). Faint lines: gateway to its likely relay, coloured by the same scale.</p>
+    <div id="reachMap"></div>
+    </div>
+
+</div>
+{% endif %}
+
+<div class="card mb-4">
+    
+    <div class="card-header"><h2 class="h5 mb-0"><i class="bi bi-graph-up"></i> Reach over time</h2></div>
+    <div class="card-body">
+    <p class="text-secondary small">Bars: median gateways per packet that day. Lines: % of packets heard by at least this node's Q1 ({{ reach.robust_threshold }} gw) and Q3 ({{ reach.wide_threshold }} gw) audience.</p>
+    <div id="reachTimeline" style="height: 300px;"></div>
+    </div>
+</div>
+
+<div class="reach-grid">
+    <div class="card mb-4">
+        
+    <div class="card-header"><h2 class="h5 mb-0"><i class="bi bi-bar-chart"></i> Audience distribution</h2></div>
+    <div class="card-body">
+    <p class="text-secondary small">How many packets were heard by exactly N gateways. The shape tells whether reach is consistent (tight peak) or erratic (long flat tail).</p>
+        <div id="reachHistogram" style="height: 240px;"></div>
+        </div>
+    </div>
+
+    <div class="card mb-4">
+        
+    <div class="card-header"><h2 class="h5 mb-0"><i class="bi bi-pie-chart"></i> Audience concentration</h2></div>
+    <div class="card-body">
+    <p class="text-secondary small">Share of all gateway receptions explained by the top-N gateways. A steep curve means your reach depends on few listeners; a flat curve means broad redundancy.</p>
+        <div id="reachCoverage" style="height: 240px;"></div>
+        </div>
+    </div>
+</div>
+
+
+<div class="card mb-4">
+    
+    <div class="card-header"><h2 class="h5 mb-0"><i class="bi bi-layers"></i> How deep it travels</h2></div>
+    <div class="card-body">
+    <p class="text-secondary small">Share of reception observations at each hop count, with average SNR per depth — the cost of every extra hop is visible in the signal.</p>
+    <div id="reachHops" style="height: 240px;"></div>
+    </div>
+</div>
+
+<div class="card mb-4">
+    
+    <div class="card-header"><h2 class="h5 mb-0"><i class="bi bi-clock-history"></i> Hour-of-day pattern</h2></div>
+    <div class="card-body">
+    <p class="text-secondary small">Average audience per packet by hour (UTC), with every day's points behind it. Dips reveal schedule-dependent problems: a router that disappears at night, congested evenings, or duty-cycle limits.</p>
+    <div id="reachHourly" style="height: 260px;"></div>
+    </div>
+</div>
+{% endif %}
+</div>
+{% endblock %}
+
+{% block extra_js %}
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+{% include 'components/openfreemap_js.html' %}
+<script src="{{ url_for('static', filename='js/openfreemap.js') }}?v={{ ASSET_VERSION }}"></script>
+
+<script>
+{% if reach.total_packets > 0 %}
+const reach = {{ reach | tojson }};
+const dayDate = d => new Date((reach.day_floor + d * 86400) * 1000)
+    .toLocaleDateString(undefined, { month: 'short', day: 'numeric', timeZone: 'UTC' });
+const labels = reach.timeline.map(t => dayDate(t.day));
+const tc = window.ChartTheme.colors();
+const palette = {
+    bar: getComputedStyle(document.body).getPropertyValue('--bs-primary').trim() || '#0d6efd',
+    ok: '#198754', wide: '#fd7e14', info: '#0d6caf', muted: '#adb5bd',
+};
+
+// Shared Chart.js defaults mirroring the telemetry-history charts: bottom
+// legend, themed ticks/grid, optional right-hand secondary axis. Legend
+// hover isolates a series group (primary series hide secondary ones).
+const reachChartDefaults = (yLeftTitle, yRightTitle) => ({
+    responsive: true,
+    maintainAspectRatio: false,
+    interaction: { mode: 'index', intersect: false },
+    plugins: {
+        legend: {
+            display: true,
+            position: 'bottom',
+            labels: { color: tc.text, boxWidth: 12, boxHeight: 12, padding: 14 },
+            onHover: (e, item, legend) => {
+                legend.chart.data.datasets.forEach((ds, i) =>
+                    legend.chart.setDatasetVisibility(i, i === item.datasetIndex || ds._secondary));
+                legend.chart.update();
+            },
+            onLeave: (e, item, legend) => {
+                legend.chart.data.datasets.forEach((ds, i) => legend.chart.setDatasetVisibility(i, true));
+                legend.chart.update();
+            },
+        },
+    },
+    scales: {
+        x: { ticks: { color: tc.tick }, grid: { color: tc.grid } },
+        y: { title: { display: !!yLeftTitle, text: yLeftTitle, color: tc.text },
+             ticks: { color: tc.tick }, grid: { color: tc.grid }, beginAtZero: true },
+        ...(yRightTitle ? {
+            y2: { position: 'right', title: { display: true, text: yRightTitle, color: tc.text },
+                  ticks: { color: tc.tick }, grid: { drawOnChartArea: false }, beginAtZero: true },
+        } : {}),
+    },
+});
+
+// Reach over time: bars = median audience, lines = % of packets at Q1/Q3 depth.
+// Chart.js needs a <canvas>; the sections hold sized <div> placeholders.
+const chartIn = id => {
+    const host = document.getElementById(id);
+    const c = document.createElement('canvas');
+    host.appendChild(c);
+    return c;
+};
+
+new Chart(chartIn('reachTimeline'), {
+    type: 'bar',
+    data: {
+        labels,
+        datasets: [
+            { label: 'median gateways per packet', data: reach.timeline.map(t => t.median_reach),
+              backgroundColor: window.ChartTheme.fade(palette.bar, 0.45), borderColor: palette.bar,
+              borderWidth: 1, order: 2 },
+            { label: `% of packets heard by ≥ ${reach.robust_threshold} gateways (this node's Q1)`,
+              data: reach.timeline.map(t => t.robust_pct), type: 'line', yAxisID: 'y2',
+              borderColor: palette.ok, backgroundColor: palette.ok, pointRadius: 3, tension: 0.3,
+              _secondary: true, order: 1 },
+            { label: `% of packets heard by ≥ ${reach.wide_threshold} gateways (Q3)`,
+              data: reach.timeline.map(t => t.wide_pct), type: 'line', yAxisID: 'y2',
+              borderColor: palette.wide, backgroundColor: palette.wide, pointRadius: 3, tension: 0.3,
+              _secondary: true, order: 0 },
+        ],
+    },
+    options: reachChartDefaults('gateways', '% of packets'),
+});
+
+// Audience distribution: packets heard by exactly N gateways.
+const histX = reach.reach_histogram.map(h => h.gateways);
+new Chart(chartIn('reachHistogram'), {
+    type: 'bar',
+    data: {
+        labels: histX,
+        datasets: [{ label: 'packets', data: reach.reach_histogram.map(h => h.packets),
+            backgroundColor: histX.map(n => n >= reach.wide_threshold ? palette.wide
+                : n >= reach.robust_threshold ? palette.ok : palette.muted) }],
+    },
+    options: reachChartDefaults('packets'),
+});
+
+// Audience concentration: share of receptions explained by the top-N gateways.
+new Chart(chartIn('reachCoverage'), {
+    type: 'line',
+    data: {
+        labels: reach.gateway_coverage.map(c => c.gateways),
+        datasets: [{ label: 'share of receptions', data: reach.gateway_coverage.map(c => c.pct),
+            borderColor: palette.bar, backgroundColor: window.ChartTheme.fade(palette.bar, 0.15),
+            fill: true, pointRadius: 3, tension: 0.3 }],
+    },
+    options: reachChartDefaults('% of receptions'),
+});
+
+// Hop depth: bars = share of receptions at each hop count (coloured by the
+// same linear scale as the map), line = average SNR at that depth.
+const hopMaxColor = Math.max(4, ...reach.hops.map(h => h.hops));
+const hopScaleColor = h => {
+    const t = Math.min(1, h / hopMaxColor);
+    const lp = (a, b, tt) => Math.round(a + (b - a) * tt);
+    if (t <= 0.5) return `rgb(${lp(25, 253, t * 2)},${lp(135, 126, t * 2)},${lp(84, 20, t * 2)})`;
+    return `rgb(${lp(253, 220, (t - 0.5) * 2)},${lp(126, 53, (t - 0.5) * 2)},${lp(20, 69, (t - 0.5) * 2)})`;
+};
+new Chart(chartIn('reachHops'), {
+    type: 'bar',
+    data: {
+        labels: reach.hops.map(h => h.hops),
+        datasets: [
+            { label: 'share of receptions', data: reach.hops.map(h => h.pct),
+              backgroundColor: reach.hops.map(h => hopScaleColor(h.hops)) },
+            { label: 'avg SNR at that depth', data: reach.hops.map(h => h.avg_snr), type: 'line',
+              yAxisID: 'y2', borderColor: palette.info, backgroundColor: palette.info,
+              pointRadius: 3, tension: 0.3, _secondary: true },
+        ],
+    },
+    options: reachChartDefaults('% of receptions', 'avg SNR (dB)'),
+});
+
+// Hour-of-day pattern: every day's per-hour audience as faint points, then
+// the overall median and average lines on top.
+const hours = Array.from({ length: 24 }, (_, h) => h);
+const hourlyMap = Object.fromEntries(reach.hourly.map(h => [h.hour, h]));
+const dayIdx = [...new Set(reach.hourly_points.map(p => p.day))].sort((a, b) => a - b);
+new Chart(chartIn('reachHourly'), {
+    type: 'scatter',
+    data: {
+        datasets: [
+            ...dayIdx.map(d => ({
+                label: `day ${d}`, data: reach.hourly_points.filter(p => p.day === d)
+                    .map(p => ({ x: p.hour, y: p.reach })),
+                backgroundColor: window.ChartTheme.fade(palette.bar, 0.15), pointRadius: 3,
+                _hidden: true,
+            })),
+            { label: 'median gateways per packet', type: 'line', showLine: true,
+              data: hours.map(h => ({ x: h, y: hourlyMap[h]?.median_reach ?? null })),
+              borderColor: palette.ok, backgroundColor: palette.ok,
+              borderWidth: 2.5, pointRadius: 3.5, pointHoverRadius: 5, tension: 0.35,
+              spanGaps: true },
+            { label: 'average gateways per packet', type: 'line', showLine: true,
+              data: hours.map(h => ({ x: h, y: hourlyMap[h]?.avg_reach ?? null })),
+              borderColor: palette.wide, backgroundColor: palette.wide, borderDash: [6, 4],
+              borderWidth: 2, pointRadius: 0, tension: 0.35, spanGaps: true },
+        ],
+    },
+    options: {
+        ...reachChartDefaults('gateways'),
+        plugins: {
+            ...reachChartDefaults().plugins,
+            legend: {
+                ...reachChartDefaults().plugins.legend,
+                labels: {
+                    ...reachChartDefaults().plugins.legend.labels,
+                    filter: (item, data) => !data.datasets[item.datasetIndex]._hidden,
+                },
+            },
+            tooltip: {
+                filter: item => !item.dataset._hidden,
+                callbacks: {
+                    title: items => items.length ? `${items[0].parsed.x}:00 UTC` : '',
+                },
+            },
+        },
+        scales: {
+            x: { type: 'linear', title: { display: true, text: 'hour (UTC)', color: tc.text },
+                 ticks: { color: tc.tick, stepSize: 2 }, grid: { color: tc.grid }, min: 0, max: 23 },
+            y: { title: { display: true, text: 'gateways', color: tc.text },
+                 ticks: { color: tc.tick }, grid: { color: tc.grid }, beginAtZero: true },
+        },
+    },
+});
+
+// Dark-mode toggles repaint the page without reloading; Chart.js colours were
+// baked from the theme at construction, so re-apply them to the live charts.
+function applyChartTheme() {
+    const t = window.ChartTheme.colors();
+    document.querySelectorAll('canvas').forEach(cv => {
+        const chart = Chart.getChart(cv);
+        if (!chart) return;
+        const legendLabels = chart.options.plugins && chart.options.plugins.legend
+            && chart.options.plugins.legend.labels;
+        if (legendLabels) legendLabels.color = t.text;
+        Object.values(chart.options.scales || {}).forEach(scale => {
+            if (scale.ticks) scale.ticks.color = t.tick;
+            if (scale.grid) scale.grid.color = t.grid;
+            if (scale.title) scale.title.color = t.text;
+        });
+        chart.update('none');
+    });
+}
+window.addEventListener('themeChanged', applyChartTheme);
+
+// Gateway table sorting: click a column header to sort by that metric,
+// second click toggles direction.
+(function () {
+    const table = document.getElementById('gwTable');
+    if (!table) return;
+    const tbody = table.querySelector('tbody');
+    const headers = table.querySelectorAll('th[data-sort]');
+    let sortKey = 'pct', sortDir = 'desc';
+
+    function apply() {
+        const rows = [...tbody.querySelectorAll('tr')];
+        rows.sort((a, b) => {
+            const va = a.dataset[sortKey], vb = b.dataset[sortKey];
+            const na = parseFloat(va), nb = parseFloat(vb);
+            const cmp = (Number.isNaN(na) || Number.isNaN(nb))
+                ? String(va).localeCompare(String(vb))
+                : na - nb;
+            return sortDir === 'asc' ? cmp : -cmp;
+        });
+        rows.forEach(r => tbody.appendChild(r));
+        headers.forEach(th => {
+            th.classList.toggle('sort-active', th.dataset.sort === sortKey);
+            th.querySelector('.arrow')?.remove();
+            if (th.dataset.sort === sortKey) {
+                const s = document.createElement('span');
+                s.className = 'arrow';
+                s.textContent = sortDir === 'asc' ? ' ▲' : ' ▼';
+                th.appendChild(s);
+            }
+        });
+    }
+
+    headers.forEach(th => th.addEventListener('click', () => {
+        const key = th.dataset.sort;
+        if (key === sortKey) sortDir = sortDir === 'asc' ? 'desc' : 'asc';
+        else { sortKey = key; sortDir = th.dataset.dir === 'asc' ? 'asc' : 'desc'; }
+        apply();
+    }));
+    apply();
+})();
+{% endif %}
+
+{% if reach.total_packets > 0 and (reach.node_position or reach.gateways | selectattr('lat', 'ne', none) | list | length > 0) %}
+(function reachMap() {
+    const nodePos = reach.node_position;
+    const gws = reach.gateways.filter(g => g.lat != null && g.lon != null);
+    if (!gws.length && !nodePos) return;
+    const map = L.map('reachMap', {...window.openFreeMapLeafletMapOptions});
+    const overlay = createOpenFreeMapOverlay();
+    if (overlay) overlay.addTo(map);
+    const bounds = [];
+    if (nodePos) bounds.push(nodePos);
+    // Linear colour scale by hop count: 0 -> green, maxHops -> red, passing
+    // through orange at the midpoint. maxHops is the worst observed average (min 4).
+    const maxHops = Math.max(4, ...gws.map(g => g.avg_hops ?? 0));
+    const lerp = (a, b, t) => Math.round(a + (b - a) * t);
+    const hopColor = h => {
+        if (h == null) return '#8a8a8a';
+        const t = Math.min(1, h / maxHops);
+        if (t <= 0.5) return `rgb(${lerp(25, 253, t * 2)},${lerp(135, 126, t * 2)},${lerp(84, 20, t * 2)})`;
+        return `rgb(${lerp(253, 220, (t - 0.5) * 2)},${lerp(126, 53, (t - 0.5) * 2)},${lerp(20, 69, (t - 0.5) * 2)})`;
+    };
+    // Radius proportional to sqrt of % packets heard (area ~ share).
+    const radius = pct => 6 + 2.2 * Math.sqrt(pct);
+    gws.forEach(g => {
+        bounds.push([g.lat, g.lon]);
+        L.circleMarker([g.lat, g.lon], {
+            radius: radius(g.pct), weight: 1,
+            color: hopColor(g.avg_hops), fillColor: hopColor(g.avg_hops),
+            fillOpacity: 0.45
+        }).addTo(map)
+          .bindTooltip(`<span class="num">${g.avg_hops != null ? Math.round(g.avg_hops) : '?'}</span>`, {
+              // Permanent numbers only for the gateways that matter; the rest
+              // pile up into one white blob on tight clusters.
+              permanent: g.pct >= 5, direction: 'center', className: 'reach-marker-tip'
+          })
+          .bindPopup(`<b>${escapeHtml(g.name || g.gateway_id)}</b><br>` +
+              `<span style="opacity:.65"><a href="/node/${encodeURIComponent(String(g.gateway_id))}">${escapeHtml(g.gateway_id)}</a> · ${escapeHtml(g.short_name || '')}</span><br>` +
+              `${g.pct}% of packets · ${g.avg_hops ?? '?'} avg hops · ${g.distance_km ?? '?'} km`);
+        // Visual node->gateway link for significant listeners.
+        if (nodePos && g.pct >= 1) {
+            L.polyline([nodePos, [g.lat, g.lon]], {
+                weight: Math.max(1, g.pct / 12), opacity: 0.25, color: '#6c757d'
+            }).addTo(map);
+        }
+        // Relay chain: gateway -> candidate with known position.
+        (g.relay_candidates || []).forEach(c => {
+            if (c.lat == null || c.lon == null) return;
+            bounds.push([c.lat, c.lon]);
+            L.polyline([[g.lat, g.lon], [c.lat, c.lon]], {
+                weight: 1.5, opacity: 0.5, color: hopColor(g.avg_hops), dashArray: '4 4'
+            }).addTo(map)
+              .bindPopup(`<b>${escapeHtml(g.name || g.gateway_id)}</b> → <b>${escapeHtml(c.short_name || c.node_name)}</b><br>${c.obs} packet${c.obs === 1 ? '' : 's'} carried this relay byte`);
+            L.circleMarker([c.lat, c.lon], {
+                radius: 4, weight: 1, color: hopColor(g.avg_hops),
+                fillColor: hopColor(g.avg_hops), fillOpacity: 0.8
+            }).addTo(map)
+              .bindPopup(`<b>${escapeHtml(c.node_name || c.hex_id)}</b><br>` +
+                  `<span style="opacity:.65"><a href="/node/${encodeURIComponent(String(c.node_id))}">${escapeHtml(c.hex_id)}</a> · byte 0x${escapeHtml(c.last_byte)} · ${escapeHtml(c.short_name || '')}</span><br>` +
+                  `likely relay for ${escapeHtml(g.name || g.gateway_id)} · ${c.obs} packet${c.obs === 1 ? '' : 's'}`);
+        });
+    });
+    if (nodePos) {
+        L.circleMarker(nodePos, {
+            radius: 8, weight: 2, color: 'var(--bs-primary, #0d6efd)',
+            fillColor: 'var(--bs-primary, #0d6efd)', fillOpacity: 0.9
+        }).addTo(map).bindPopup(`<b>${escapeHtml({{ node.node_name | tojson }})}</b><br>this node`);
+    }
+    const legend = L.control({position: 'bottomleft'});
+    legend.onAdd = () => {
+        const d = L.DomUtil.create('div', 'reach-map-legend');
+        // CSS gradient matching hopColor interpolation.
+        const stops = [0, .25, .5, .75, 1].map(t => `${hopColor(t * maxHops)} ${Math.round(t * 100)}%`).join(',');
+        d.innerHTML = '<div>avg hops</div>' +
+            `<div style="height:8px;width:140px;border-radius:4px;background:linear-gradient(to right, ${stops})"></div>` +
+            `<div style="display:flex;justify-content:space-between"><span>0</span><span>${maxHops}</span></div>` +
+            '<div style="margin-top:2px">bubble = share · dashed = relay</div>';
+        return d;
+    };
+    legend.addTo(map);
+    // Average depth chip: typical hop count weighted by receptions.
+    const hopObs = reach.hops || [];
+    const totObs = hopObs.reduce((s, h) => s + h.obs, 0);
+    if (totObs > 0) {
+        const weighted = hopObs.reduce((s, h) => s + h.hops * h.obs, 0) / totObs;
+        const chip = L.control({position: 'topleft'});
+        chip.onAdd = () => {
+            const d = L.DomUtil.create('div', 'reach-map-legend');
+            d.innerHTML = `<b>${weighted.toFixed(2)} hops</b> avg depth · ${totObs} reception${totObs === 1 ? '' : 's'}`;
+            return d;
+        };
+        chip.addTo(map);
+    }
+    map.fitBounds(bounds, {padding: [30, 30]});
+    // Toggle full-screen height, button in the map's own top-right corner.
+    const expand = L.control({position: 'topright'});
+    expand.onAdd = () => {
+        const b = L.DomUtil.create('button', 'btn btn-sm btn-outline-secondary bg-body');
+        b.innerHTML = '<i class="bi bi-arrows-fullscreen" aria-hidden="true"></i>';
+        b.title = 'Toggle full-screen height';
+        b.style.cursor = 'pointer';
+        L.DomEvent.on(b, 'click', (e) => {
+            L.DomEvent.stop(e);
+            const el = document.getElementById('reachMap');
+            el.classList.toggle('reach-map-full');
+            b.classList.toggle('btn-primary', el.classList.contains('reach-map-full'));
+            b.classList.toggle('btn-outline-secondary');
+            setTimeout(() => map.invalidateSize(), 60);
+        });
+        return b;
+    };
+    expand.addTo(map);
+})();
+{% endif %}
+
+// Global time-range drives the window: map preset -> days for this
+// server-rendered page and navigate; local buttons write back to the global
+// control so both stay in sync. Runs even on empty or position-less reports
+// so users can widen the window directly from the navbar.
+(function () {
+    var PRESET_DAYS = { '15m': 1, '1h': 1, '6h': 1, '24h': 1, '7d': 7, '30d': 30, 'all': {{ reach.retention_days or 30 }} };
+    var DAYS_PRESET = { 1: '24h', 7: '7d', 30: '30d' };
+    var currentDays = {{ days | int }};
+    if (!window.MallaRange) return;
+    window.MallaRange.onRangeChange(function (range, meta) {
+        if (meta && meta.via === 'override') return;
+        var days = PRESET_DAYS[range.key];
+        if (!days) return; // custom: keep current window
+        var here = new URLSearchParams(location.search);
+        var activeDays = parseInt(here.get('days') || String(currentDays), 10);
+        if (activeDays !== days) {
+            here.set('days', days);
+            location.search = here.toString();
+        }
+    });
+    // Reflect the current global preset on the page buttons and route clicks
+    // back into the global control.
+    document.querySelectorAll('.node-hero [data-days]').forEach(function (b) {
+        b.addEventListener('click', function () {
+            if (window.MallaRange && DAYS_PRESET[parseInt(b.dataset.days, 10)]) {
+                window.MallaRange.set(DAYS_PRESET[parseInt(b.dataset.days, 10)], null, { via: 'override' });
+            } // else custom fall-through: plain navigation
+        });
+    });
+})();
+</script>
+{% endblock %}
+

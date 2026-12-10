@@ -10,6 +10,7 @@ import time
 from datetime import datetime, timedelta
 from typing import Any
 
+from .. import activity_rollup
 from ..database.connection import get_db_connection
 from ..database.repositories import PacketRepository
 from ..utils.node_utils import get_bulk_node_names
@@ -26,12 +27,28 @@ def _plotly_escape(value: object) -> str:
     surrounding template tags (e.g. ``<br>``) stay literal because we own them
     (CWE-79).
     """
-    return (
-        str(value)
-        .replace("&", "&amp;")
-        .replace("<", "&lt;")
-        .replace(">", "&gt;")
-    )
+    return str(value).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _rollup_gateway_ids() -> list[str]:
+    """Distinct gateway ids from the capture-maintained quarter rollup.
+
+    The rollup is pruned in lockstep with ``packet_history``, so it holds the
+    same set of gateways the retention window still remembers. Reading it is
+    an order of magnitude cheaper than a DISTINCT over the packet table.
+    """
+    try:
+        conn = get_db_connection()
+        try:
+            rows = conn.execute(
+                f"SELECT DISTINCT gateway_id FROM {activity_rollup.GATEWAY_TABLE} "
+                "WHERE gateway_id IS NOT NULL ORDER BY gateway_id"
+            ).fetchall()
+        finally:
+            conn.close()
+        return [row[0] for row in rows]
+    except Exception:  # noqa: BLE001 - callers fall back to packet_history
+        return []
 
 
 class GatewayService:
@@ -76,18 +93,35 @@ class GatewayService:
             conn = get_db_connection()
             cursor = conn.cursor()
 
-            # Get total unique gateways
-            cursor.execute(
-                """
-                SELECT COUNT(DISTINCT gateway_id) as total_gateways
-                FROM packet_history
-                WHERE gateway_id IS NOT NULL
-                AND timestamp >= ? AND timestamp <= ?
-            """,
-                (start_time_dt.timestamp(), end_time.timestamp()),
+            # Aggregate totals come from the capture-maintained quarter
+            # rollups: a DISTINCT over 24h of packet_history takes seconds on
+            # a multi-gigabyte table, while the buckets answer in
+            # milliseconds. Fall back to the live queries when the rollup has
+            # not covered the window yet (fresh DB, capture still backfilling).
+            window_floor = activity_rollup.bucket_start(start_time_dt.timestamp())
+            total_gateways = (
+                cursor.execute(
+                    f"SELECT COUNT(DISTINCT gateway_id) "
+                    f"FROM {activity_rollup.GATEWAY_TABLE} "
+                    f"WHERE bucket >= ? AND gateway_id IS NOT NULL",
+                    (window_floor,),
+                ).fetchone()[0]
+                or 0
             )
 
-            total_gateways = cursor.fetchone()["total_gateways"] or 0
+            if not total_gateways:
+                # Get total unique gateways
+                cursor.execute(
+                    """
+                    SELECT COUNT(DISTINCT gateway_id) as total_gateways
+                    FROM packet_history
+                    WHERE gateway_id IS NOT NULL
+                    AND timestamp >= ? AND timestamp <= ?
+                """,
+                    (start_time_dt.timestamp(), end_time.timestamp()),
+                )
+
+                total_gateways = cursor.fetchone()["total_gateways"] or 0
 
             # Get gateway distribution (top 20)
             cursor.execute(
@@ -127,18 +161,31 @@ class GatewayService:
                     }
                 )
 
-            # Get nodes with gateway counts
-            cursor.execute(
-                """
-                SELECT COUNT(DISTINCT from_node_id) as nodes_with_gateways
-                FROM packet_history
-                WHERE gateway_id IS NOT NULL
-                AND timestamp >= ? AND timestamp <= ?
-            """,
-                (start_time_dt.timestamp(), end_time.timestamp()),
+            # Senders heard in the window. The node bucket rollup records
+            # every packet sender (received rows always carry a gateway), so
+            # it matches the live DISTINCT count while staying tiny.
+            nodes_with_gateways = (
+                cursor.execute(
+                    f"SELECT COUNT(DISTINCT node_id) "
+                    f"FROM {activity_rollup.NODE_TABLE} WHERE bucket >= ?",
+                    (window_floor,),
+                ).fetchone()[0]
+                or 0
             )
 
-            nodes_with_gateways = cursor.fetchone()["nodes_with_gateways"] or 0
+            if not nodes_with_gateways:
+                # Get nodes with gateway counts
+                cursor.execute(
+                    """
+                    SELECT COUNT(DISTINCT from_node_id) as nodes_with_gateways
+                    FROM packet_history
+                    WHERE gateway_id IS NOT NULL
+                    AND timestamp >= ? AND timestamp <= ?
+                """,
+                    (start_time_dt.timestamp(), end_time.timestamp()),
+                )
+
+                nodes_with_gateways = cursor.fetchone()["nodes_with_gateways"] or 0
 
             # Calculate gateway diversity score (0-100)
             # Based on total gateways and distribution
@@ -259,6 +306,56 @@ class GatewayService:
         logger.info("Gateway service cache cleared")
 
     @staticmethod
+    def get_gateway_count(hours: int = 24) -> int:
+        """Distinct gateways heard in the window, from the quarter rollup.
+
+        The dashboard only needs the count. Counting the multi-gigabyte
+        ``packet_history`` takes seconds; the capture-maintained bucket table
+        answers it in milliseconds. Falls back to the live count when the
+        rollup has no rows for the window (fresh database, or capture has not
+        backfilled yet).
+        """
+        cache_key = f"gateway_count_{hours}h"
+        now = time.time()
+        cached = GatewayService._cache.get(cache_key)
+        if cached and now - cached[0] < GatewayService._cache_ttl_seconds:
+            return cached[1]
+
+        end_time = time.time()
+        start_time = end_time - hours * 3600
+        floor = activity_rollup.bucket_start(start_time)
+
+        count = 0
+        try:
+            conn = get_db_connection()
+            try:
+                count = conn.execute(
+                    f"SELECT COUNT(DISTINCT gateway_id) "
+                    f"FROM {activity_rollup.GATEWAY_TABLE} "
+                    f"WHERE bucket >= ? AND gateway_id IS NOT NULL",
+                    (floor,),
+                ).fetchone()[0]
+            finally:
+                conn.close()
+        except Exception:  # noqa: BLE001 - rollup must never break the dashboard
+            count = 0
+
+        if not count:
+            conn = get_db_connection()
+            try:
+                count = conn.execute(
+                    "SELECT COUNT(DISTINCT gateway_id) FROM packet_history "
+                    "WHERE gateway_id IS NOT NULL AND timestamp >= ?",
+                    (start_time,),
+                ).fetchone()[0]
+            finally:
+                conn.close()
+
+        count = int(count or 0)
+        GatewayService._cache[cache_key] = (now, count)
+        return count
+
+    @staticmethod
     def get_available_gateways() -> list[dict[str, Any]]:
         """
         Get list of available gateways with their display names.
@@ -266,8 +363,16 @@ class GatewayService:
         Returns:
             List of gateway dictionaries with id and display_name
         """
+        cache_key = "available_gateways"
+        now = time.time()
+        cached = GatewayService._cache.get(cache_key)
+        if cached and now - cached[0] < GatewayService._cache_ttl_seconds:
+            return cached[1]
+
         try:
-            gateway_ids = PacketRepository.get_unique_gateway_ids()
+            gateway_ids = (
+                _rollup_gateway_ids() or PacketRepository.get_unique_gateway_ids()
+            )
 
             # Convert gateway IDs to node IDs for name lookup where possible
             gateway_node_ids = []
@@ -301,6 +406,7 @@ class GatewayService:
             # Sort by display name
             gateways.sort(key=lambda x: x["display_name"])
 
+            GatewayService._cache[cache_key] = (now, gateways)
             return gateways
 
         except Exception as e:
