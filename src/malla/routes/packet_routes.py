@@ -7,6 +7,8 @@ from datetime import UTC, datetime
 from typing import Any
 
 from flask import Blueprint, render_template, request
+from meshtastic import mesh_pb2
+from meshtastic.protobuf import mesh_beacon_pb2, telemetry_pb2
 
 from ..database.connection import get_db_connection
 
@@ -14,11 +16,25 @@ from ..database.connection import get_db_connection
 from ..database.repositories import LocationRepository, NodeRepository, PacketRepository
 from ..models.traceroute import TraceroutePacket
 from ..utils.node_utils import convert_node_id, get_bulk_node_names
+from ..utils.telemetry_fields import telemetry_rows
 from ..utils.traceroute_graph import build_combined_traceroute_graph
 
 logger = logging.getLogger(__name__)
 
 packet_bp = Blueprint("packet", __name__)
+
+# Portnums whose payload is UTF-8 text rather than a protobuf message.
+_TEXT_PORTNUMS = frozenset({"TEXT_MESSAGE_APP", "ALERT_APP", "REPLY_APP"})
+
+
+def _packet_enum_name(enum_wrapper: Any, value: Any) -> str | None:
+    """Name a MeshPacket enum value, or None when absent/unknown."""
+    if not isinstance(value, int) or isinstance(value, bool):
+        return None
+    try:
+        return enum_wrapper.Name(value)
+    except ValueError:
+        return None
 
 
 def sort_receptions_for_display(
@@ -68,8 +84,64 @@ def sort_receptions_for_display(
     return sorted(receptions, key=_sort_key)
 
 
-def get_packet_details(packet_id: int) -> dict[str, Any] | None:
-    """Get comprehensive details for a specific packet including all receptions."""
+def _reception_clauses(filters: dict[str, Any], params: list[Any]) -> list[str]:
+    """SQL fragments matching the packets-list membership filters.
+
+    The grouped badge counts rows after every list filter; the expansion must
+    apply the same clauses or the badge and the expanded receptions disagree.
+    """
+    clauses: list[str] = []
+
+    def add(clause: str, value: Any) -> None:
+        clauses.append(clause)
+        params.append(value)
+
+    if filters.get("since") is not None:
+        add("timestamp >= ?", filters["since"])
+    if filters.get("until") is not None:
+        add("timestamp <= ?", filters["until"])
+    if filters.get("gateway_id"):
+        add("gateway_id = ?", filters["gateway_id"])
+    if filters.get("portnum_name"):
+        add("portnum_name = ?", filters["portnum_name"])
+    if filters.get("primary_channel"):
+        add("channel_id = ?", filters["primary_channel"])
+    if filters.get("min_rssi") is not None:
+        add("rssi >= ?", filters["min_rssi"])
+    if filters.get("max_rssi") is not None:
+        add("rssi <= ?", filters["max_rssi"])
+    if filters.get("hop_count") is not None:
+        add("(hop_start - hop_limit) = ?", filters["hop_count"])
+    if filters.get("from_node") is not None:
+        add("from_node_id = ?", filters["from_node"])
+    if filters.get("to_node") is not None:
+        add("to_node_id = ?", filters["to_node"])
+    if filters.get("exclude_from") is not None:
+        add("from_node_id != ?", filters["exclude_from"])
+    if filters.get("exclude_to") is not None:
+        add("to_node_id != ?", filters["exclude_to"])
+    search = filters.get("search")
+    if search:
+        clauses.append(
+            "(portnum_name LIKE ? OR gateway_id LIKE ? OR channel_id LIKE ?"
+            " OR CAST(from_node_id AS TEXT) LIKE ?"
+            " OR CAST(to_node_id AS TEXT) LIKE ?)"
+        )
+        params.extend([f"%{search}%"] * 5)
+    return clauses
+
+
+def get_packet_details(
+    packet_id: int,
+    reception_filters: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Get comprehensive details for a specific packet including all receptions.
+
+    ``reception_filters`` (``since``/``until`` epoch seconds, ``gateway_id``,
+    ``portnum_name``) narrows the correlated receptions to the page's active
+    grouped query: the grouped badge counts only rows matching those, so the
+    expansion must ask with the same membership or the counts disagree.
+    """
     logger.info(f"Getting packet details for packet {packet_id}")
 
     try:
@@ -114,6 +186,14 @@ def get_packet_details(packet_id: int) -> dict[str, Any] | None:
         )
         packet["has_payload"] = packet["payload_length"] > 0
         packet["success"] = packet["processed_successfully"]
+        packet["transport_mechanism_name"] = _packet_enum_name(
+            mesh_pb2.MeshPacket.TransportMechanism,
+            packet.get("transport_mechanism"),
+        )
+        packet["ack_proof_status_name"] = _packet_enum_name(
+            mesh_pb2.MeshPacket.AckProofStatus,
+            packet.get("ack_proof_status"),
+        )
 
         # Ensure mesh_packet_id is an integer for template formatting
         if packet["mesh_packet_id"] is not None:
@@ -121,6 +201,14 @@ def get_packet_details(packet_id: int) -> dict[str, Any] | None:
                 packet["mesh_packet_id"] = int(packet["mesh_packet_id"])
             except (ValueError, TypeError):
                 packet["mesh_packet_id"] = None
+
+        # mesh_packet_id 0 is the "unset" sentinel: no real mesh packet
+        # carries it, but databases accumulate many such rows. Correlating
+        # receptions on it would merge every zero-id row into one giant
+        # reception list (issue #146), so treat it as missing and fall back
+        # to time-based correlation below.
+        if packet["mesh_packet_id"] == 0:
+            packet["mesh_packet_id"] = None
 
         # Get node names
         node_ids = [packet["from_node_id"], packet["to_node_id"]]
@@ -164,48 +252,61 @@ def get_packet_details(packet_id: int) -> dict[str, Any] | None:
         receptions: list[dict[str, Any]] = []
         if packet["mesh_packet_id"] is not None:
             # Use mesh_packet_id for accurate correlation
+            receipt_where = "WHERE mesh_packet_id = ? AND id != ?"
+            receipt_params: list[Any] = [packet["mesh_packet_id"], packet_id]
+            filters = reception_filters or {}
+            clauses = _reception_clauses(filters, receipt_params)
+            if clauses:
+                receipt_where += " AND " + " AND ".join(clauses)
             cursor.execute(
-                """
+                f"""
                 SELECT
                     id, timestamp, gateway_id, channel_id, rssi, snr, hop_limit, hop_start,
                     payload_length, processed_successfully,
                     raw_payload, from_node_id, to_node_id, portnum, portnum_name, relay_node,
                     mesh_packet_id
                 FROM packet_history
-                WHERE mesh_packet_id = ?
-                AND id != ?
+                {receipt_where}
                 ORDER BY timestamp ASC
             """,
-                (packet["mesh_packet_id"], packet_id),
+                receipt_params,
             )
 
             logger.info(
                 f"Correlating packets using mesh_packet_id: {packet['mesh_packet_id']}"
             )
         else:
-            # Fallback to time-based correlation for older packets without mesh_packet_id
+            # Fallback to time-based correlation for older packets without
+            # (integer) mesh_packet_id: honour the same reception filters so
+            # both correlation paths stay in parity with the grouped counts.
             time_window = 2
+            receipt_where = (
+                "WHERE from_node_id = ? AND timestamp BETWEEN ? AND ?"
+                " AND portnum = ? AND id != ?"
+            )
+            receipt_params = [
+                packet["from_node_id"],
+                packet["timestamp"] - time_window,
+                packet["timestamp"] + time_window,
+                packet["portnum"],
+                packet_id,
+            ]
+            filters = dict(reception_filters or {})
+            clauses = _reception_clauses(filters, receipt_params)
+            if clauses:
+                receipt_where += " AND " + " AND ".join(clauses)
             cursor.execute(
-                """
+                f"""
                 SELECT
                     id, timestamp, gateway_id, channel_id, rssi, snr, hop_limit, hop_start,
                     payload_length, processed_successfully,
                     raw_payload, from_node_id, to_node_id, portnum, portnum_name, relay_node,
                     mesh_packet_id
                 FROM packet_history
-                WHERE from_node_id = ?
-                AND timestamp BETWEEN ? AND ?
-                AND portnum = ?
-                AND id != ?
+                {receipt_where}
                 ORDER BY timestamp ASC
             """,
-                (
-                    packet["from_node_id"],
-                    packet["timestamp"] - time_window,
-                    packet["timestamp"] + time_window,
-                    packet["portnum"],
-                    packet_id,
-                ),
+                receipt_params,
             )
 
             logger.info(
@@ -508,7 +609,7 @@ def get_packet_details(packet_id: int) -> dict[str, Any] | None:
 
 def decode_packet_payload(packet: dict[str, Any]) -> dict[str, Any] | None:
     """Attempt to decode packet payload based on portnum using the new dynamic discovery system."""
-    if not packet["raw_payload"]:
+    if not packet.get("raw_payload"):
         return None
 
     try:
@@ -574,22 +675,31 @@ def decode_packet_payload(packet: dict[str, Any]) -> dict[str, Any] | None:
                 }
 
             elif packet["portnum_name"] == "TELEMETRY_APP":
-                # Convert Telemetry protobuf to expected format
-                raw_data = decoded_payload
-                data = {"time": raw_data.get("time")}
-
-                if "device_metrics" in raw_data:
-                    data["device_metrics"] = raw_data["device_metrics"]
-
-                if "environment_metrics" in raw_data:
-                    data["environment_metrics"] = raw_data["environment_metrics"]
-
-                if "air_quality_metrics" in raw_data:
-                    data["air_quality_metrics"] = raw_data["air_quality_metrics"]
-
-                if "power_metrics" in raw_data:
-                    data["power_metrics"] = raw_data["power_metrics"]
-
+                # Every variant and field the packet reports, both as raw
+                # variant dicts (for /api/v1/packets/<id> and JSON inspection)
+                # and as formatted sections for packet_detail.html. Driven by
+                # the protobuf schema so a sensor the firmware adds is shown
+                # without touching the route.
+                telemetry = telemetry_pb2.Telemetry()
+                telemetry.ParseFromString(packet["raw_payload"])
+                data: dict[str, Any] = {
+                    # ``time`` is a plain proto3 field (no presence): 0 = unset.
+                    "time": telemetry.time or None,
+                    "sections": telemetry_rows(telemetry),
+                }
+                for sub_field, sub_value in telemetry.ListFields():
+                    if sub_field.name == "time" or sub_field.message_type is None:
+                        continue
+                    data[sub_field.name] = {
+                        field.name: (
+                            list(value)
+                            if field.is_repeated
+                            else value.hex()
+                            if isinstance(value, bytes)
+                            else value
+                        )
+                        for field, value in sub_value.ListFields()
+                    }
                 payload_info["data"] = data
 
             elif packet["portnum_name"] == "NEIGHBORINFO_APP":
@@ -925,16 +1035,21 @@ def get_all_protobuf_message_classes() -> dict[str, Any]:
 
         import meshtastic
 
-        # Get all protobuf modules
-        protobuf_modules = [attr for attr in dir(meshtastic) if attr.endswith("_pb2")]
+        # Get all protobuf modules. Most live at the package root, but newer
+        # packet payloads (MeshBeacon) ship in a submodule that the package
+        # __init__ does not re-export.
+        protobuf_modules = {
+            attr: getattr(meshtastic, attr)
+            for attr in dir(meshtastic)
+            if attr.endswith("_pb2")
+        }
+        protobuf_modules["mesh_beacon_pb2"] = mesh_beacon_pb2
 
         # Map to store all discovered message classes
         all_message_classes: dict[str, Any] = {}
 
-        for module_name in protobuf_modules:
+        for module_name, module in protobuf_modules.items():
             try:
-                module = getattr(meshtastic, module_name)
-
                 # Find all protobuf message classes in this module
                 for name, obj in inspect.getmembers(module):
                     if inspect.isclass(obj) and hasattr(obj, "DESCRIPTOR"):
@@ -973,7 +1088,7 @@ def get_protobuf_message_class_for_portnum(portnum_name: str) -> Any | None:
             "WAYPOINT_APP": "Waypoint",  # From mesh_pb2
             "AUDIO_APP": None,  # Custom format - no standard protobuf
             "DETECTION_SENSOR_APP": None,  # Custom format
-            "REPLY_APP": None,  # Custom format
+            "REPLY_APP": None,  # ASCII plaintext (handled by _TEXT_PORTNUMS)
             "IP_TUNNEL_APP": None,  # Custom format
             "SERIAL_APP": None,  # Custom format
             "STORE_FORWARD_APP": "StoreAndForward",  # From storeforward_pb2
@@ -990,7 +1105,14 @@ def get_protobuf_message_class_for_portnum(portnum_name: str) -> Any | None:
             "PAXCOUNTER_APP": "Paxcount",  # From paxcount_pb2
             "PRIVATE_APP": None,  # Custom format
             "RETICULUM_TUNNEL_APP": None,  # Custom format
-            "ALERT_APP": None,  # Custom format or not available
+            "ALERT_APP": None,  # Text message (same encoding as TEXT_MESSAGE_APP)
+            "REMOTE_SHELL_APP": "RemoteShell",  # From mesh_pb2
+            "KEY_VERIFICATION_APP": "KeyVerification",  # From mesh_pb2
+            "NODE_STATUS_APP": "StatusMessage",  # From mesh_pb2
+            "MESH_BEACON_APP": "MeshBeacon",  # From mesh_beacon_pb2
+            "PAGING_APP": None,  # Reserved; payload protobuf not shipped yet
+            "STORE_FORWARD_PLUSPLUS_APP": None,
+            "GROUPALARM_APP": None,
             "UNKNOWN_APP": None,
             "MAX": None,
         }
@@ -1040,7 +1162,7 @@ def decode_protobuf_payload(packet: dict[str, Any]) -> dict[str, Any] | None:
             }
 
         # Special case for text messages - they're UTF-8 strings, not protobuf
-        if portnum_name == "TEXT_MESSAGE_APP":
+        if portnum_name in _TEXT_PORTNUMS:
             try:
                 return {
                     "text": raw_payload.decode("utf-8"),

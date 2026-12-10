@@ -16,6 +16,26 @@
 (function () {
   "use strict";
 
+  /**
+   * GET a /api/v1 JSON resource. Prefers the shared api-client (envelope
+   * unwrapping, silent retry); falls back to a direct fetch for early calls.
+   */
+  async function apiGetV1(path) {
+    if (window.MallaAPI && typeof window.MallaAPI.getDetailed === "function") {
+      const { data } = await window.MallaAPI.getDetailed(path, { silent: true });
+      return data;
+    }
+    const res = await fetch(path, { headers: { Accept: "application/json" } });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const body = await res.json();
+    if (body && typeof body === "object" && "data" in body && "meta" in body) return body.data;
+    return body;
+  }
+
+  // Fallback labels for the most common metrics; the backend sends a label per
+  // series (schema-driven catalog), and anything else derives one from the
+  // field name (wind_speed -> "Wind Speed"). The series list itself comes from
+  // the backend, so a sensor the firmware reports charts without a client change.
   const METRIC_LABELS = {
     temperature: "Temperature",
     relative_humidity: "Humidity",
@@ -29,17 +49,58 @@
     air_util_tx: "Air Util TX",
   };
 
-  // One chart per group; only related metrics share a chart.
-  const CHART_GROUPS = [
-    {
-      title: "Environment",
-      metrics: ["temperature", "relative_humidity", "barometric_pressure", "gas_resistance", "iaq", "lux"],
-    },
-    { title: "Power", metrics: ["battery_level", "voltage"] },
-    { title: "Radio", metrics: ["channel_utilization", "air_util_tx"] },
-  ];
+  const labelFor = (metric, series) =>
+    (series && series.label) ||
+    METRIC_LABELS[metric] ||
+    metric.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
 
-  const COLORS = ["#0e7490", "#f59e0b", "#6366f1", "#16a34a", "#dc3545", "#0891b2"];
+  // Chart order for the groups the backend tags series with; groups it sends
+  // that are not listed here are appended after these, in payload order.
+  const GROUP_TITLES = {
+    environment: "Environment",
+    weather: "Weather",
+    air_quality: "Air Quality",
+    soil: "Soil / Water",
+    health: "Health",
+    power: "Power",
+    channel: "Radio",
+    radio: "Radio",
+    system: "System",
+    host: "Host",
+    other: "Other",
+  };
+  const GROUP_ORDER = [
+    "environment",
+    "weather",
+    "air_quality",
+    "soil",
+    "health",
+    "power",
+    "radio",
+    "system",
+    "host",
+    "other",
+  ];
+  // Groups sharing a chart (device channel/air utilisation and local stats
+  // describe the same radio) merge under one title.
+  const GROUP_ALIAS = { channel: "radio" };
+
+  // Distinct hues first; a group can hold many series (a full weather station
+  // reports a dozen), so the palette repeats only after twelve metrics.
+  const COLORS = [
+    "#0e7490",
+    "#f59e0b",
+    "#6366f1",
+    "#16a34a",
+    "#dc3545",
+    "#0891b2",
+    "#a855f7",
+    "#b45309",
+    "#15803d",
+    "#be185d",
+    "#4d7c0f",
+    "#7c3aed",
+  ];
   const MIN_WINDOW = 86400; // smallest zoom window: one day
   const GAP_LIMIT = 86400; // break the line across gaps longer than 24h
   const OFFLINE_AFTER = 86400; // flag "offline" only after 24h without telemetry
@@ -48,28 +109,9 @@
     if (typeof window.formatTimestamp === "function") return window.formatTimestamp(ts, format);
     return new Date(ts * 1000).toLocaleString();
   }
-  function isDark() {
-    return document.documentElement.getAttribute("data-bs-theme") === "dark";
-  }
-  function themeColors() {
-    const d = isDark();
-    return {
-      tick: d ? "#adb5bd" : "#6c757d",
-      grid: d ? "rgba(255,255,255,0.09)" : "rgba(0,0,0,0.06)",
-      text: d ? "#dee2e6" : "#495057",
-      crosshair: d ? "rgba(255,255,255,0.4)" : "rgba(0,0,0,0.3)",
-    };
-  }
-  function fade(color, alpha) {
-    if (alpha == null) alpha = 0.15;
-    if (typeof color === "string" && color[0] === "#" && color.length === 7) {
-      const r = parseInt(color.slice(1, 3), 16);
-      const g = parseInt(color.slice(3, 5), 16);
-      const b = parseInt(color.slice(5, 7), 16);
-      return `rgba(${r},${g},${b},${alpha})`;
-    }
-    return color;
-  }
+  const isDark = () => window.ChartTheme.isDark();
+  const themeColors = () => window.ChartTheme.colors();
+  const fade = (color, alpha) => window.ChartTheme.fade(color, alpha);
 
   // --- Perceptual band opacity ---------------------------------------------
   // A translucent band's prominence is its perceptual contrast against the
@@ -135,27 +177,7 @@
   }
 
   // Vertical crosshair drawn at chart._crosshairX (a timestamp) on every chart.
-  const crosshairPlugin = {
-    id: "telemetryCrosshair",
-    afterDatasetsDraw(chart) {
-      const x = chart._crosshairX;
-      if (x == null) return;
-      const xs = chart.scales.x;
-      if (!xs || x < xs.min || x > xs.max) return;
-      const px = xs.getPixelForValue(x);
-      const area = chart.chartArea;
-      const ctx = chart.ctx;
-      ctx.save();
-      ctx.beginPath();
-      ctx.moveTo(px, area.top);
-      ctx.lineTo(px, area.bottom);
-      ctx.lineWidth = 1;
-      ctx.setLineDash([4, 3]);
-      ctx.strokeStyle = themeColors().crosshair;
-      ctx.stroke();
-      ctx.restore();
-    },
-  };
+  const crosshairPlugin = window.ChartTheme.crosshair;
 
   class NodeTelemetryChart {
     constructor(nodeId) {
@@ -224,8 +246,7 @@
       this.rangeMin = null;
       this.rangeMax = null;
       try {
-        const res = await fetch(`/api/node/${this.nodeId}/telemetry?range=${this.range}`);
-        const data = await res.json();
+        const data = await apiGetV1(`/api/v1/nodes/${this.nodeId}/telemetry?range=${this.range}`);
         if (this.loadingEl) this.loadingEl.style.display = "none";
         this.render((data && data.series) || {});
         this.rangeMin = this.fullMin;
@@ -250,8 +271,7 @@
       min = Math.floor(min);
       max = Math.ceil(max);
       try {
-        const res = await fetch(`/api/node/${this.nodeId}/telemetry?start=${min}&end=${max}`);
-        const data = await res.json();
+        const data = await apiGetV1(`/api/v1/nodes/${this.nodeId}/telemetry?since=${min}&until=${max}`);
         const series = (data && data.series) || {};
         if (!Object.keys(series).length) return; // keep the current view
         this.destroyCharts();
@@ -272,15 +292,27 @@
     render(series) {
       this.fullMin = Infinity;
       this.fullMax = -Infinity;
-      for (const group of CHART_GROUPS) {
-        const metrics = group.metrics.filter((m) => series[m] && series[m].points && series[m].points.length);
-        if (!metrics.length) continue;
-        metrics.forEach((m) => {
-          const pts = series[m].points;
-          this.fullMin = Math.min(this.fullMin, pts[0][0]);
-          this.fullMax = Math.max(this.fullMax, pts[pts.length - 1][0]);
-        });
-        this.charts.push(this.buildChart(group, metrics, series));
+      // Group whatever the backend reported: the series list is schema-driven,
+      // so a node's own sensor set (wind, rain, air quality, one-wire probes,
+      // ...) decides the charts. Unknown groups keep their own chart at the end.
+      const groups = new Map();
+      for (const metric of Object.keys(series)) {
+        const s = series[metric];
+        if (!s || !s.points || !s.points.length) continue;
+        const key = GROUP_ALIAS[s.group] || s.group || "other";
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(metric);
+        this.fullMin = Math.min(this.fullMin, s.points[0][0]);
+        this.fullMax = Math.max(this.fullMax, s.points[s.points.length - 1][0]);
+      }
+      const rank = (key) => {
+        const i = GROUP_ORDER.indexOf(key);
+        return i < 0 ? GROUP_ORDER.length : i;
+      };
+      const ordered = [...groups.keys()].sort((a, b) => rank(a) - rank(b));
+      for (const key of ordered) {
+        const title = GROUP_TITLES[key] || labelFor(key);
+        this.charts.push(this.buildChart({ title, key }, groups.get(key), series));
       }
       if (this.hintEl) this.hintEl.style.display = this.charts.length ? "" : "none";
       if (!this.charts.length) this.showEmpty(true, "No telemetry reported by this node.");
@@ -289,6 +321,8 @@
 
     updateOffline(latest) {
       if (!this.offlineEl) return;
+      // v1 returns ISO strings here; normalize before the numeric age check.
+      if (typeof latest === "string") latest = Date.parse(latest) / 1000;
       if (!isFinite(latest) || Date.now() / 1000 - latest <= OFFLINE_AFTER) {
         this.offlineEl.style.display = "none";
         return;
@@ -395,7 +429,7 @@
         datasets.push({
           _metric: metric,
           _band_data: s.band || null,
-          label: (METRIC_LABELS[metric] || metric) + (s.unit ? ` (${s.unit})` : ""),
+          label: labelFor(metric, s) + (s.unit ? ` (${s.unit})` : ""),
           data: s.points.map((p) => ({ x: p[0], y: p[1] })),
           yAxisID: axisId,
           borderColor: color,
@@ -421,7 +455,7 @@
         scales[axisId] = {
           position: idx === 1 ? "right" : "left",
           display: visible,
-          title: { display: visible, text: s.unit || METRIC_LABELS[metric] || metric, color: tc.text },
+          title: { display: visible, text: s.unit || labelFor(metric, s), color: tc.text },
           ticks: { color: tc.tick },
           grid: { drawOnChartArea: idx === 0, color: tc.grid },
         };
@@ -714,25 +748,28 @@
     }
 
     // When the zero-baseline toggle is on, pin each axis to its natural full
-    // scale: percentages 0–100, cell voltage 0–4.6 V, anything else 0–auto.
-    // When off, clear the fixed bounds so the axis auto-fits the data again.
+    // scale: percentages 0–100, cell voltage 0–4.6 V (suggestedMax so higher
+    // rails like 5 V USB or 12 V solar expand instead of clipping), anything
+    // else 0–auto. When off, clear bounds so the axis auto-fits again.
     applyZeroScale(scale, unit) {
       if (!this.zeroBase) {
         scale.min = undefined;
         scale.max = undefined;
+        scale.suggestedMax = undefined;
         scale.beginAtZero = false;
         return;
       }
       scale.beginAtZero = true;
+      scale.min = 0;
       if (unit === "%") {
-        scale.min = 0;
         scale.max = 100;
+        scale.suggestedMax = undefined;
       } else if (unit === "V") {
-        scale.min = 0;
-        scale.max = 4.6;
-      } else {
-        scale.min = 0;
         scale.max = undefined;
+        scale.suggestedMax = 4.6;
+      } else {
+        scale.max = undefined;
+        scale.suggestedMax = undefined;
       }
     }
 

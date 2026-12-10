@@ -33,8 +33,8 @@ from __future__ import annotations
 
 import argparse
 import http.client
-import os
 import logging
+import os
 import shutil
 import socket
 import sqlite3
@@ -44,8 +44,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from meshtastic import mesh_pb2
-from meshtastic import portnums_pb2
+from meshtastic import mesh_pb2, portnums_pb2
 from meshtastic.protobuf import mqtt_pb2
 from playwright.sync_api import sync_playwright
 
@@ -113,6 +112,12 @@ _configure_playwright_nodejs_path()
 # sentinel to the URL returned by _build_demo_database().
 PACKET_GRAPH_ROUTE = "/packet/__combined_traceroute_demo__"
 
+# Node-reach report for "Test Gateway Alpha": fixture packets heard by several
+# gateways, a known position and a boot-refreshed latest-position rollup, so the
+# page has every section (table, map, charts) populated. 7d matches the default
+# global range, keeping the navbar and the page's window buttons consistent.
+REACH_ROUTE = "/node/1128074276/reach?days=7"
+
 
 def _assemble_gif(frames_dir: Path, gif_dest: Path) -> bool:
     """Combine sequential frame PNGs into a looping animated GIF.
@@ -145,11 +150,13 @@ def _assemble_gif(frames_dir: Path, gif_dest: Path) -> bool:
     )
     return gif_dest.exists()
 
+
 # The list of (route, output filename) to capture – order matters for README.
 # JPEG is used for smaller, README-friendly assets.
 PAGES: list[tuple[str, str]] = [
     ("/", "dashboard.jpg"),
     ("/nodes", "nodes.jpg"),
+    (REACH_ROUTE, "reach.jpg"),
     ("/packets", "packets.jpg"),
     ("/chat", "chat.jpg"),
     ("/traceroute", "traceroutes.jpg"),
@@ -200,7 +207,7 @@ def _wait_until_healthy(host: str, port: int, timeout: float = 10.0) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _build_demo_database(db_path: Path) -> None:
+def _build_demo_database(db_path: Path) -> str | None:
     """Create a fresh demo SQLite DB at *db_path* using the fixtures."""
 
     if db_path.exists():
@@ -532,7 +539,9 @@ def _seed_demo_traceroute_receptions(db_path: Path) -> str | None:
 
         main = dict(row)
         mesh_packet_id = main["mesh_packet_id"]
-        channel_index = main["channel_index"] if main["channel_index"] is not None else 0
+        channel_index = (
+            main["channel_index"] if main["channel_index"] is not None else 0
+        )
 
         # Hearing gateways: fixture nodes with names so the graph shows
         # labels. Each reception carries its own route variant (same mesh
@@ -546,10 +555,34 @@ def _seed_demo_traceroute_receptions(db_path: Path) -> str | None:
         #   D – heard early:  source -> 0x11111111 -> 0x44444444 (gateway here)
         # (gateway_id, snr, rssi, route_nodes, snr_towards)
         reception_specs = [
-            ("!deadbeef", -9.4, -88, [0x11111111, 0x33333333, 0x44444444], [-6.0, -9.0, -12.0, -15.0]),  # TNGC
-            ("!dddddddd", -12.7, -97, [0x11111111, 0x33333333, 0x44444444], [-6.0, -9.0, -12.0, -15.0]),  # TEND
-            ("!77777777", -7.9, -81, [0x11111111, 0x33333333], [-5.0, -8.0, -11.0]),  # TMNH
-            ("!88888888", -15.3, -105, [0x11111111, 0x33333333], [-5.0, -8.0, -11.0]),  # TBNI
+            (
+                "!deadbeef",
+                -9.4,
+                -88,
+                [0x11111111, 0x33333333, 0x44444444],
+                [-6.0, -9.0, -12.0, -15.0],
+            ),  # TNGC
+            (
+                "!dddddddd",
+                -12.7,
+                -97,
+                [0x11111111, 0x33333333, 0x44444444],
+                [-6.0, -9.0, -12.0, -15.0],
+            ),  # TEND
+            (
+                "!77777777",
+                -7.9,
+                -81,
+                [0x11111111, 0x33333333],
+                [-5.0, -8.0, -11.0],
+            ),  # TMNH
+            (
+                "!88888888",
+                -15.3,
+                -105,
+                [0x11111111, 0x33333333],
+                [-5.0, -8.0, -11.0],
+            ),  # TBNI
             ("!bbbbbbbb", -10.8, -92, [0x11111111, 0x33333333], [-5.0, -8.0]),  # TENL
             ("!abdddde4", -11.6, -100, [0x11111111, 0x44444444], [-7.0, -10.0]),  # TNBR
         ]
@@ -686,6 +719,9 @@ def _capture_screenshots(
         page.on("pageerror", lambda error: _LOG.error(f"BROWSER ERROR: {error}"))
 
         for route, filename in PAGES:
+            # The reach capture grows the viewport to fit the whole report;
+            # restore the standard frame for the next page.
+            page.set_viewport_size({"width": 1920, "height": 1200})
             if route == PACKET_GRAPH_ROUTE:
                 if packet_graph_url is None:
                     _LOG.warning("No demo traceroute packet – skipping graph shots")
@@ -760,7 +796,9 @@ def _capture_screenshots(
                             }""",
                             timeout=20000,
                         )
-                        _LOG.info("Dashboard: Charts, table, and loading state are ready")
+                        _LOG.info(
+                            "Dashboard: Charts, table, and loading state are ready"
+                        )
 
                         # Give Chart.js animations time to finish drawing every panel.
                         page.wait_for_timeout(6000)
@@ -1203,6 +1241,41 @@ def _capture_screenshots(
                         _LOG.warning(f"Line-of-sight setup failed: {e}")
                         pass  # Continue with screenshot even if analysis fails
 
+                elif filename == "reach.jpg":
+                    # Chart.js draws into <canvas>, and Chromium only paints the
+                    # visible viewport into a full-page screenshot: panels below
+                    # the fold come out blank. Wait for every chart, then grow
+                    # the viewport to the document height and capture without
+                    # scrolling/stitching.
+                    try:
+                        page.wait_for_function(
+                            """() => {
+                                const ids = ['reachTimeline', 'reachHistogram',
+                                             'reachCoverage', 'reachHops', 'reachHourly'];
+                                return ids.every(id => {
+                                    const host = document.getElementById(id);
+                                    const cv = host && host.querySelector('canvas');
+                                    const chart = cv && window.Chart && Chart.getChart(cv);
+                                    return chart && chart.data.datasets.some(
+                                        ds => Array.isArray(ds.data) && ds.data.length > 0
+                                    );
+                                });
+                            }""",
+                            timeout=15000,
+                        )
+                        # Let chart animations finish and the basemap tiles paint.
+                        page.wait_for_timeout(2500)
+                        height = page.evaluate(
+                            "() => Math.ceil(document.documentElement.scrollHeight)"
+                        )
+                        page.set_viewport_size(
+                            {"width": 1920, "height": min(height, 12000)}
+                        )
+                        page.wait_for_timeout(1500)
+                        screenshot_kwargs["full_page"] = False
+                    except Exception as e:
+                        _LOG.warning(f"Reach chart readiness failed: {e}")
+
                 elif route == "/chat":
                     try:
                         page.wait_for_function(
@@ -1353,9 +1426,7 @@ def _capture_screenshots(
                             "#combined-traceroute-graph svg .node-group",
                             timeout=15000,
                         )
-                        page.wait_for_selector(
-                            "#reception-groups .rec", timeout=15000
-                        )
+                        page.wait_for_selector("#reception-groups .rec", timeout=15000)
                         page.wait_for_timeout(800)
                         # From here on the branch owns the README entry – the
                         # generic tail must not write a JPEG under the GIF
@@ -1407,7 +1478,11 @@ def _capture_screenshots(
                         frames_dir = out_dir / "packet_graph_frames"
                         frames_dir.mkdir(parents=True, exist_ok=True)
 
-                        def _frame(name: str) -> None:
+                        def _frame(
+                            name: str,
+                            frames_dir: Path = frames_dir,
+                            frame_kwargs: dict = frame_kwargs,
+                        ) -> None:
                             page.screenshot(path=str(frames_dir / name), **frame_kwargs)
 
                         def _click_node(
@@ -1528,9 +1603,7 @@ def _capture_screenshots(
                         gif_dest = out_dir / filename
                         if _assemble_gif(frames_dir, gif_dest):
                             images.append(gif_dest)
-                            _LOG.info(
-                                "Captured packet graph GIF → %s", gif_dest.name
-                            )
+                            _LOG.info("Captured packet graph GIF → %s", gif_dest.name)
                         else:
                             _LOG.warning("Failed to assemble packet graph GIF")
                         captured_here = True
