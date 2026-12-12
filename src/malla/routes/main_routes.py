@@ -6,10 +6,8 @@ import logging
 
 from flask import Blueprint, render_template, request
 
-# Import from the new modular architecture
-from ..database.repositories import (
-    DashboardRepository,
-)
+from ..database.connection import required_tables_missing
+from .boot_guidance import uninitialized_db_response
 
 logger = logging.getLogger(__name__)
 main_bp = Blueprint("main", __name__)
@@ -17,32 +15,17 @@ main_bp = Blueprint("main", __name__)
 
 @main_bp.route("/")
 def dashboard():
-    """Dashboard route with network statistics."""
-    try:
-        # Get basic dashboard stats
-        stats = DashboardRepository.get_stats()
+    """Dashboard shell; every number comes from ``/api/v1/stats/summary``.
 
-        # Get gateway count from the quarter rollup (the full statistics
-        # distribution is only needed on the gateway pages).
-        from ..services.gateway_service import GatewayService
-
-        gateway_count = GatewayService.get_gateway_count(hours=24)
-
-        return render_template(
-            "dashboard.html",
-            stats=stats,
-            gateway_count=gateway_count,
-        )
-    except Exception as e:
-        logger.error(f"Error loading dashboard: {e}")
-        # Fallback to basic stats without gateway info
-        stats = DashboardRepository.get_stats()
-        return render_template(
-            "dashboard.html",
-            stats=stats,
-            gateway_count=0,
-            error_message="Some dashboard features may be unavailable",
-        )
+    The page reads no data at render time, so it streams immediately and the
+    API can take as long as it needs. The uninitialized-database check runs
+    up front (same catalog read the error handler does) so a capture-less
+    boot still answers with the coded 503 guidance instead of a shell that
+    would only ever show API errors.
+    """
+    if required_tables_missing():
+        return uninitialized_db_response()
+    return render_template("dashboard.html")
 
 
 @main_bp.route("/map")
