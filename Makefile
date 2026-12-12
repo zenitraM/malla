@@ -1,4 +1,4 @@
-.PHONY: help install install-dev test test-cov lint format clean build upload docs serve-docs
+.PHONY: help install install-dev test test-js test-cov lint format clean build upload docs serve-docs
 .DEFAULT_GOAL := help
 
 help: ## Show this help message
@@ -13,6 +13,10 @@ install-dev: ## Install with development dependencies
 
 test: ## Run tests
 	uv run pytest
+	node --test tests/unit/test_*.js
+
+test-js: ## Run JavaScript unit tests (node --test)
+	node --test tests/unit/test_*.js
 
 test-cov: ## Run tests with coverage
 	uv run pytest --cov=src/malla --cov-report=html --cov-report=term

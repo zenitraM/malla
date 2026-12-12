@@ -29,6 +29,9 @@
             playwright-driver
             playwright-test
 
+            # Node: runs the JS unit tests (tests/unit/test_*.js via node --test)
+            nodejs
+
             #build deps
             git
             gnumake
