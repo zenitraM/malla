@@ -111,8 +111,6 @@ malla-migrate-to-postgres --sqlite meshtastic_history.db --dry-run
 
 The copy keeps packet ids, converts SQLite 0/1 flags to booleans, and writes `observed_at` from `timestamp` so Timescale can place each row in the right chunk. Non-numeric `mesh_packet_id` values are hashed to a stable integer and logged. If the destination already holds packets, pass `--replace` to truncate Malla tables first.
 
-Fork notes with features worth porting later: [docs/fork-features.md](docs/fork-features.md).
-
 **For development with local code changes:**
 ```bash
 # Edit docker-compose.yml to uncomment the 'build: .' lines
