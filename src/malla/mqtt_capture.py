@@ -137,6 +137,8 @@ node_cache: dict[
 ] = {}  # In-memory cache: {node_id_numeric: {'hex_id': '!abc123', 'long_name': 'Name', 'short_name': 'Short', 'last_updated': timestamp}}
 cleanup_thread: threading.Thread | None = None  # Background thread for data cleanup
 stop_cleanup = threading.Event()  # Event to signal cleanup thread to stop
+derived_thread: threading.Thread | None = None
+stop_derived = threading.Event()
 
 # Packets received between the MQTT connect and the end of the write-locking
 # migrations queue here instead of being dropped (see on_message).
@@ -583,6 +585,7 @@ def log_packet_to_database(
         )
         # Timescale routes the hypertable on observed_at before BEFORE INSERT
         # triggers run, so the partition key must be present in the INSERT.
+        packet_id = None
         if using_postgres():
             cursor.execute(
                 """
@@ -593,9 +596,12 @@ def log_packet_to_database(
                  channel_index, rx_time, pki_encrypted, next_hop, relay_node, tx_after,
                  message_type, raw_service_envelope, parsing_error)
                 VALUES (?, to_timestamp(?), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                RETURNING id
                 """,
                 (current_time, current_time, *packet_values[1:]),
             )
+            inserted = cursor.fetchone()
+            packet_id = int(inserted[0]) if inserted is not None else None
         else:
             cursor.execute(
                 """
@@ -609,8 +615,42 @@ def log_packet_to_database(
                 """,
                 packet_values,
             )
+            packet_id = cursor.lastrowid
 
         conn.commit()
+
+        # Default path: packet_history is the queue, the worker fills derived
+        # tables. Live decode stays optional and runs after the history commit
+        # so a derived failure cannot roll back the raw archive.
+        if packet_id is not None:
+            from .derived_store import live_enabled, write_decoded_packet
+
+            if live_enabled():
+                try:
+                    write_decoded_packet(
+                        conn,
+                        packet_id=int(packet_id),
+                        timestamp=float(current_time),
+                        from_node_id=from_node_id,
+                        to_node_id=to_node_id,
+                        gateway_id=gateway_id,
+                        channel_id=channel_id,
+                        mesh_packet_id=mesh_packet_id,
+                        portnum=portnum,
+                        portnum_name=portnum_name,
+                        rssi=rssi,
+                        snr=snr,
+                        hop_limit=hop_limit,
+                        hop_start=hop_start,
+                        relay_node=relay_node,
+                        payload_length=payload_length,
+                        raw_payload=raw_payload,
+                        processed_successfully=processed_successfully,
+                    )
+                    conn.commit()
+                except Exception as derived_exc:  # noqa: BLE001
+                    logging.warning("Derived history write failed: %s", derived_exc)
+
         conn.close()
 
 
@@ -681,6 +721,11 @@ def cleanup_old_data() -> None:
             )
             packets_deleted = cursor.rowcount
 
+            from .derived_store import prune_derived
+
+            prune_derived(conn)
+            conn.commit()
+
             # Delete node_info records for nodes that haven't been seen recently
             # and have no packets in the packet_history table
             cursor.execute(
@@ -730,10 +775,30 @@ def cleanup_worker() -> None:
 
     # Run cleanup immediately on startup
     cleanup_old_data()
+    from .derived_store import prune_derived
+
+    try:
+        prune_conn = _db_connect(timeout=30.0)
+        try:
+            prune_derived(prune_conn)
+            prune_conn.commit()
+        finally:
+            prune_conn.close()
+    except Exception as prune_exc:  # noqa: BLE001
+        logging.warning("Derived retention prune failed: %s", prune_exc)
 
     # Then run cleanup every hour
     while not stop_cleanup.wait(3600):  # Wait for 1 hour or until stop signal
         cleanup_old_data()
+        try:
+            prune_conn = _db_connect(timeout=30.0)
+            try:
+                prune_derived(prune_conn)
+                prune_conn.commit()
+            finally:
+                prune_conn.close()
+        except Exception as prune_exc:  # noqa: BLE001
+            logging.warning("Derived retention prune failed: %s", prune_exc)
 
     logging.info("Cleanup worker thread stopped")
 
@@ -1095,15 +1160,39 @@ def process_message(topic: str, payload: bytes) -> None:
             processed_successfully = True
 
         elif mesh_packet.decoded.portnum == portnums_pb2.PortNum.MAP_REPORT_APP:
-            # Handle MAP_REPORT_APP packets specifically
+            # Official /2/map/ reports are unencrypted ServiceEnvelopes.
+            # Decode MapReport so node_info gets names/hardware even when the
+            # node never sent NODEINFO_APP. Firmware stays on the map_report
+            # history table when that flag is on.
             from_node_display = _sanitize_for_log(
                 get_node_display_name(from_node_id_numeric)
             )
             via_mqtt_str = (
                 " (via MQTT)" if getattr(mesh_packet, "via_mqtt", False) else ""
             )
+            try:
+                report = mqtt_pb2.MapReport()
+                report.ParseFromString(mesh_packet.decoded.payload)
+                hw_model_str = get_enum_name(
+                    mesh_pb2.HardwareModel.DESCRIPTOR, report.hw_model
+                ).replace("UNSET", "Unknown")
+                role_str = get_enum_name(
+                    config_pb2.Config.DeviceConfig.Role.DESCRIPTOR, report.role
+                )
+                update_node_cache(
+                    node_id=from_node_id_numeric,
+                    hex_id=f"!{int(from_node_id_numeric):08x}",
+                    long_name=report.long_name or None,
+                    short_name=report.short_name or None,
+                    hw_model=hw_model_str,
+                    role=role_str,
+                    primary_channel=service_envelope.channel_id
+                    if service_envelope
+                    else None,
+                )
+            except Exception as map_exc:  # noqa: BLE001
+                logging.debug("MAP_REPORT decode failed: %s", map_exc)
 
-            # Log MAP_REPORT packet (protobuf structure may not be available)
             logging.debug(
                 f"🗺️ MAP_REPORT from {from_node_display}{via_mqtt_str}: {len(mesh_packet.decoded.payload)} bytes"
             )
@@ -1355,6 +1444,18 @@ def main() -> None:
     cleanup_thread.start()
     logging.info("Data cleanup thread started.")
 
+    from .derived_store import run_derived_worker
+
+    global derived_thread
+    stop_derived.clear()
+    derived_thread = threading.Thread(
+        target=run_derived_worker,
+        args=(stop_derived, lambda: _db_connect(timeout=60.0)),
+        daemon=True,
+        name="malla-derived-worker",
+    )
+    derived_thread.start()
+
     try:
         # Keep the main thread alive
         optimize_interval = 3600  # refresh query-planner stats hourly
@@ -1446,6 +1547,7 @@ def main() -> None:
     finally:
         # Signal cleanup thread to stop
         stop_cleanup.set()
+        stop_derived.set()
 
         # Wait for cleanup thread to finish (with timeout)
         if cleanup_thread and cleanup_thread.is_alive():
@@ -1453,6 +1555,8 @@ def main() -> None:
             cleanup_thread.join(timeout=5)
             if cleanup_thread.is_alive():
                 logging.warning("Cleanup thread did not finish gracefully")
+        if derived_thread and derived_thread.is_alive():
+            derived_thread.join(timeout=5)
 
         logging.info("Stopping MQTT client loop...")
         mqtt_client.loop_stop()

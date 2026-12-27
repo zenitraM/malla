@@ -23,6 +23,8 @@ def test_bool_and_blob_conversion():
     assert convert_value("packet_history", "processed_successfully", 1) is True
     assert convert_value("packet_history", "via_mqtt", 0) is False
     assert convert_value("node_info", "is_licensed", None) is None
+    assert convert_value("map_report", "has_opted_report_location", 1) is True
+    assert convert_value("map_report", "has_default_channel", 0) is False
     assert convert_value("packet_history", "raw_payload", b"\x01\x02") == b"\x01\x02"
     assert convert_value("packet_history", "from_node_id", 0xFFFFFFFF) == 0xFFFFFFFF
     hashed = convert_value("packet_history", "mesh_packet_id", "multi_gw_000")

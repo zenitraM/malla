@@ -111,6 +111,9 @@ malla-migrate-to-postgres --sqlite meshtastic_history.db --dry-run
 
 The copy keeps packet ids, converts SQLite 0/1 flags to booleans, and writes `observed_at` from `timestamp` so Timescale can place each row in the right chunk. Non-numeric `mesh_packet_id` values are hashed to a stable integer and logged. If the destination already holds packets, pass `--replace` to truncate Malla tables first.
 
+**Optional decoded history tables:**
+`packet_history` stays the raw archive and the durable queue for optional decoded tables. An instance can additionally store receptions, telemetry, positions, traceroutes and MapReports. Each table has its own enable flag, TTL and node filter (`*_node_ids` allowlist or `*_name_regex`). Empty filters keep every node. Default decode is an async worker (`derived_decode_mode=background`). `live` and `both` remain available. After a migration or after turning a flag on, run `malla-backfill-derived`. Official `/2/map/` reports are documented in [docs/map-report.md](docs/map-report.md).
+
 **For development with local code changes:**
 ```bash
 # Edit docker-compose.yml to uncomment the 'build: .' lines
@@ -366,6 +369,12 @@ The following keys are recognised:
 | `mqtt_client_id`    | str | `""`                                     | MQTT client ID. Leave empty for a randomly generated ID (recommended). | `MALLA_MQTT_CLIENT_ID` |
 | `default_channel_key` | str | `"1PG7OiApB1nwvP+rz05pAQ=="`         | Default channel key(s) for decryption (base64). Supports comma-separated list of keys - each will be tried in order until successful. | `MALLA_DEFAULT_CHANNEL_KEY` |
 | `data_retention_hours` | int | `0`                                     | Number of hours after which to delete old data (0 = never delete). Automatically cleans up packet_history and node_info records older than specified hours. | `MALLA_DATA_RETENTION_HOURS` |
+| `store_packet_reception` | bool | `false` | Store decoded gateway receptions without payload blobs. | `MALLA_STORE_PACKET_RECEPTION` |
+| `store_telemetry` | bool | `false` | Store every decoded telemetry field. | `MALLA_STORE_TELEMETRY` |
+| `store_position` | bool | `false` | Store every decoded position, including opted-in MapReport locations. | `MALLA_STORE_POSITION` |
+| `store_traceroute` | bool | `false` | Store decoded traceroute hops. | `MALLA_STORE_TRACEROUTE` |
+| `store_map_report` | bool | `false` | Store decoded `/2/map/` MapReports, including firmware. | `MALLA_STORE_MAP_REPORT` |
+| `derived_decode_mode` | str | `"background"` | `background` (worker), `live` or `both`. | `MALLA_DERIVED_DECODE_MODE` |
 | `trusted_proxy_ips` | str | `null`                              | Comma-separated IPs of trusted reverse proxies. Malla only trusts the configured client-IP header from these exact peers. When running via Gunicorn, these same IPs are passed to `forwarded_allow_ips` so only those peers can forward headers. | `MALLA_TRUSTED_PROXY_IPS` |
 | `trusted_proxy_client_ip_header` | str | `"X-Forwarded-For"`         | Header used to derive the real client IP from a trusted proxy. Recommended for Anubis: `X-Real-IP`. | `MALLA_TRUSTED_PROXY_CLIENT_IP_HEADER` |
 | `otlp_endpoint` | str    | `null`                              | OpenTelemetry endpoint for sending traces (e.g. `http://localhost:4317`). | `MALLA_OTLP_ENDPOINT` |

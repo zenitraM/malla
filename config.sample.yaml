@@ -89,6 +89,24 @@ debug: false
 # Number of hours after which to delete old data (0 = never delete)
 # data_retention_hours: 0
 
+# Optional decoded history tables. Off keeps the historic packet_history-only
+# behaviour. TTL 0 keeps that table forever. Empty node_ids and name_regex
+# store every node; otherwise a node matches the allowlist OR the regex
+# against hex_id, long_name or short_name.
+# store_packet_reception: false
+# store_telemetry: false
+# store_position: false
+# store_traceroute: false
+# store_map_report: false
+# derived_decode_mode: "background"   # background | live | both
+# packet_reception_ttl_hours: 2160
+# telemetry_ttl_hours: 8760
+# position_ttl_hours: 4320
+# traceroute_ttl_hours: 2160
+# map_report_ttl_hours: 4320
+# telemetry_node_ids: "!433c68b4,1125935348"
+# telemetry_name_regex: "^FW-"
+
 # OpenTelemetry settings
 # Endpoint for sending traces (e.g. "http://localhost:4317")
 # otlp_endpoint: ""

@@ -295,7 +295,8 @@ def bootstrap_postgres(url: str) -> None:
         )
         conn.commit()
 
-        if _timescale_available(conn):
+        timescale = _timescale_available(conn)
+        if timescale:
             conn.execute(
                 "SELECT create_hypertable("
                 "'packet_history', 'observed_at', "
@@ -319,6 +320,10 @@ def bootstrap_postgres(url: str) -> None:
             except Exception as exc:  # noqa: BLE001 - compression is optional
                 conn.rollback()
                 logger.warning("Timescale compression policy skipped: %s", exc)
+
+        from .derived_schema import ensure_postgres_schema
+
+        ensure_postgres_schema(conn, timescale=timescale)
 
         for statement in INDEX_SQL:
             conn.execute(statement)

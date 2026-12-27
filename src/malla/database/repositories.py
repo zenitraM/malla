@@ -4672,10 +4672,10 @@ class LocationRepository:
                 # A historical end_time must return the latest position *inside
                 # the window; the latest-position rollup keeps only the newest
                 # overall. Overlay each node's newest in-window POSITION_APP
-                # packet (decoded here) on the latest-row metadata.
+                # or opted-in MAP_REPORT_APP packet on the latest-row metadata.
                 meta_by_node = {loc["node_id"]: loc for loc in locations}
                 hist_conditions = [
-                    "portnum_name = 'POSITION_APP'",
+                    "portnum IN (3, 73)",
                     "raw_payload IS NOT NULL",
                 ]
                 hist_params: list[Any] = []
@@ -4695,7 +4695,7 @@ class LocationRepository:
                     hist_params.append(gateway_id)
                 best: dict[int, tuple[float, sqlite3.Row]] = {}
                 for hrow in cursor.execute(
-                    "SELECT id, from_node_id, timestamp, gateway_id, raw_payload"
+                    "SELECT id, from_node_id, timestamp, gateway_id, raw_payload, portnum"
                     " FROM packet_history WHERE "
                     + " AND ".join(hist_conditions)
                     + " ORDER BY id DESC",
@@ -4711,19 +4711,12 @@ class LocationRepository:
 
                 hist_locations: list[dict[str, Any]] = []
                 for node_id, (_ts, hrow) in sorted(best.items()):
-                    try:
-                        position = mesh_pb2.Position()
-                        position.ParseFromString(hrow["raw_payload"])
-                        lat = position.latitude_i / 1e7 if position.latitude_i else None
-                        lon = (
-                            position.longitude_i / 1e7 if position.longitude_i else None
-                        )
-                    except Exception as exc:  # noqa: BLE001 - skip bad payload
-                        logger.warning(
-                            f"Failed to decode historical position {hrow['id']}: {exc}"
-                        )
-                        continue
-                    if not lat or not lon:
+                    from ..utils.reported_position import decode_reported_position
+
+                    decoded = decode_reported_position(
+                        hrow["portnum"], hrow["raw_payload"]
+                    )
+                    if decoded is None:
                         continue
                     meta = meta_by_node.get(node_id, {})
                     hist_locations.append(
@@ -4737,15 +4730,15 @@ class LocationRepository:
                             "hw_model": meta.get("hw_model"),
                             "role": meta.get("role"),
                             "primary_channel": meta.get("primary_channel"),
-                            "latitude": lat,
-                            "longitude": lon,
-                            "altitude": position.altitude or None,
+                            "latitude": decoded["latitude"],
+                            "longitude": decoded["longitude"],
+                            "altitude": decoded["altitude"],
                             "timestamp": hrow["timestamp"],
-                            "precision_bits": getattr(position, "precision_bits", None),
+                            "precision_bits": decoded["precision_bits"],
                             "precision_meters": _position_precision_meters(
-                                getattr(position, "precision_bits", None)
+                                decoded["precision_bits"]
                             ),
-                            "sats_in_view": getattr(position, "sats_in_view", None),
+                            "sats_in_view": decoded["sats_in_view"],
                             "gateway_id": hrow["gateway_id"],
                         }
                     )
@@ -4785,10 +4778,11 @@ class LocationRepository:
                 SELECT
                     timestamp,
                     raw_payload,
+                    portnum,
                     """ + dialect.unix_datetime('timestamp') + """ as timestamp_str
                 FROM packet_history
                 WHERE from_node_id = ?
-                AND portnum = 3  -- POSITION_APP
+                AND portnum IN (3, 73)
                 AND raw_payload IS NOT NULL
                 ORDER BY timestamp DESC
                 LIMIT ?
@@ -4802,28 +4796,19 @@ class LocationRepository:
                     if not row["raw_payload"]:
                         continue
 
-                    # Decode position from raw protobuf payload
-                    position = mesh_pb2.Position()
-                    position.ParseFromString(row["raw_payload"])
+                    from ..utils.reported_position import decode_reported_position
 
-                    # Extract coordinates (stored as integers, need to divide by 1e7)
-                    latitude = (
-                        position.latitude_i / 1e7 if position.latitude_i else None
+                    decoded = decode_reported_position(
+                        row["portnum"], row["raw_payload"]
                     )
-                    longitude = (
-                        position.longitude_i / 1e7 if position.longitude_i else None
-                    )
-                    altitude = position.altitude if position.altitude else None
-
-                    # Skip invalid coordinates
-                    if not latitude or not longitude:
+                    if decoded is None:
                         continue
 
                     locations.append(
                         {
-                            "latitude": latitude,
-                            "longitude": longitude,
-                            "altitude": altitude,
+                            "latitude": decoded["latitude"],
+                            "longitude": decoded["longitude"],
+                            "altitude": decoded["altitude"],
                             "timestamp": row["timestamp"],
                             "timestamp_str": row["timestamp_str"],
                         }
@@ -4867,49 +4852,32 @@ class LocationRepository:
             # Fetch the most recent POSITION_APP packet for this node
             cursor.execute(
                 """
-                SELECT timestamp, raw_payload
+                SELECT timestamp, raw_payload, portnum
                 FROM packet_history
                 WHERE from_node_id = ?
-                  AND portnum = 3            -- POSITION_APP
+                  AND portnum IN (3, 73)
                   AND raw_payload IS NOT NULL
                 ORDER BY timestamp DESC
-                LIMIT 1
+                LIMIT 50
                 """,
                 (node_id,),
             )
-            row = cursor.fetchone()
+            from ..utils.reported_position import decode_reported_position
 
-            if not row:
-                conn.close()
-                return None
-
-            # Decode protobuf – this is the same logic used elsewhere but for a single row
-            try:
-                position = mesh_pb2.Position()
-                position.ParseFromString(row["raw_payload"])
-
-                latitude = position.latitude_i / 1e7 if position.latitude_i else None
-                longitude = position.longitude_i / 1e7 if position.longitude_i else None
-                altitude = position.altitude if position.altitude else None
-
-                if not latitude or not longitude or latitude == 0 or longitude == 0:
-                    conn.close()
-                    return None
-
+            for row in cursor.fetchall():
+                decoded = decode_reported_position(row["portnum"], row["raw_payload"])
+                if decoded is None:
+                    continue
                 result = {
-                    "latitude": latitude,
-                    "longitude": longitude,
-                    "altitude": altitude,
+                    "latitude": decoded["latitude"],
+                    "longitude": decoded["longitude"],
+                    "altitude": decoded["altitude"],
                     "timestamp": row["timestamp"],
                 }
                 conn.close()
                 return result
-            except Exception as e:
-                logger.warning(
-                    f"Failed to decode position payload for node {node_id}: {e}"
-                )
-                conn.close()
-                return None
+            conn.close()
+            return None
         except Exception as e:
             logger.error(f"Error getting latest location for node {node_id}: {e}")
             raise
@@ -4924,106 +4892,80 @@ class LocationRepository:
             cursor = conn.cursor()
 
             # First try to get the most recent location before or at the target timestamp
+            from ..utils.reported_position import decode_reported_position
+
             query_before = """
-                SELECT timestamp, raw_payload
+                SELECT timestamp, raw_payload, portnum
                 FROM packet_history
                 WHERE from_node_id = ?
-                AND portnum = 3  -- POSITION_APP
+                AND portnum IN (3, 73)
                 AND timestamp <= ?
                 AND raw_payload IS NOT NULL
                 ORDER BY timestamp DESC
-                LIMIT 1
+                LIMIT 50
             """
 
             cursor.execute(query_before, (node_id, target_timestamp))
-            location_before = cursor.fetchone()
+            for location_before in cursor.fetchall():
+                decoded = decode_reported_position(
+                    location_before["portnum"], location_before["raw_payload"]
+                )
+                if decoded is None:
+                    continue
+                age_seconds = target_timestamp - location_before["timestamp"]
+                age_hours = age_seconds / 3600
 
-            if location_before:
-                try:
-                    # Decode position from raw protobuf payload
-                    position = mesh_pb2.Position()
-                    position.ParseFromString(location_before["raw_payload"])
+                if age_hours <= 24:
+                    age_warning = f"from {age_hours:.1f}h ago"
+                elif age_hours <= 168:  # 1 week
+                    age_warning = f"from {age_hours / 24:.1f}d ago"
+                else:
+                    age_warning = f"from {age_hours / 168:.1f}w ago"
 
-                    # Extract coordinates (stored as integers, need to divide by 1e7)
-                    latitude = (
-                        position.latitude_i / 1e7 if position.latitude_i else None
-                    )
-                    longitude = (
-                        position.longitude_i / 1e7 if position.longitude_i else None
-                    )
-                    altitude = position.altitude if position.altitude else None
-
-                    if latitude and longitude:
-                        age_seconds = target_timestamp - location_before["timestamp"]
-                        age_hours = age_seconds / 3600
-
-                        if age_hours <= 24:
-                            age_warning = f"from {age_hours:.1f}h ago"
-                        elif age_hours <= 168:  # 1 week
-                            age_warning = f"from {age_hours / 24:.1f}d ago"
-                        else:
-                            age_warning = f"from {age_hours / 168:.1f}w ago"
-
-                        return {
-                            "latitude": latitude,
-                            "longitude": longitude,
-                            "altitude": altitude,
-                            "timestamp": location_before["timestamp"],
-                            "age_warning": age_warning,
-                        }
-                except Exception as e:
-                    logger.warning(f"Failed to decode position from raw payload: {e}")
+                return {
+                    "latitude": decoded["latitude"],
+                    "longitude": decoded["longitude"],
+                    "altitude": decoded["altitude"],
+                    "timestamp": location_before["timestamp"],
+                    "age_warning": age_warning,
+                }
 
             # If no location before target, try to get the earliest location after
             query_after = """
-                SELECT timestamp, raw_payload
+                SELECT timestamp, raw_payload, portnum
                 FROM packet_history
                 WHERE from_node_id = ?
-                AND portnum = 3  -- POSITION_APP
+                AND portnum IN (3, 73)
                 AND timestamp > ?
                 AND raw_payload IS NOT NULL
                 ORDER BY timestamp ASC
-                LIMIT 1
+                LIMIT 50
             """
 
             cursor.execute(query_after, (node_id, target_timestamp))
-            location_after = cursor.fetchone()
+            for location_after in cursor.fetchall():
+                decoded = decode_reported_position(
+                    location_after["portnum"], location_after["raw_payload"]
+                )
+                if decoded is None:
+                    continue
+                age_seconds = location_after["timestamp"] - target_timestamp
+                age_hours = age_seconds / 3600
 
-            if location_after:
-                try:
-                    # Decode position from raw protobuf payload
-                    position = mesh_pb2.Position()
-                    position.ParseFromString(location_after["raw_payload"])
+                if age_hours <= 24:
+                    age_warning = f"from {age_hours:.1f}h later"
+                elif age_hours <= 168:  # 1 week
+                    age_warning = f"from {age_hours / 24:.1f}d later"
+                else:
+                    age_warning = f"from {age_hours / 168:.1f}w later"
 
-                    # Extract coordinates (stored as integers, need to divide by 1e7)
-                    latitude = (
-                        position.latitude_i / 1e7 if position.latitude_i else None
-                    )
-                    longitude = (
-                        position.longitude_i / 1e7 if position.longitude_i else None
-                    )
-                    altitude = position.altitude if position.altitude else None
-
-                    if latitude and longitude:
-                        age_seconds = location_after["timestamp"] - target_timestamp
-                        age_hours = age_seconds / 3600
-
-                        if age_hours <= 24:
-                            age_warning = f"from {age_hours:.1f}h later"
-                        elif age_hours <= 168:  # 1 week
-                            age_warning = f"from {age_hours / 24:.1f}d later"
-                        else:
-                            age_warning = f"from {age_hours / 168:.1f}w later"
-
-                        return {
-                            "latitude": latitude,
-                            "longitude": longitude,
-                            "altitude": altitude,
-                            "timestamp": location_after["timestamp"],
-                            "age_warning": age_warning,
-                        }
-                except Exception as e:
-                    logger.warning(f"Failed to decode position from raw payload: {e}")
+                return {
+                    "latitude": decoded["latitude"],
+                    "longitude": decoded["longitude"],
+                    "altitude": decoded["altitude"],
+                    "timestamp": location_after["timestamp"],
+                    "age_warning": age_warning,
+                }
 
             conn.close()
             return None

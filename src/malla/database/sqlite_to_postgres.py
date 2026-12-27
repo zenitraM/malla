@@ -42,6 +42,22 @@ TABLES: tuple[str, ...] = (
     "link_day_rollup",
     "route_day_rollup",
     "packet_history",
+    "packet_reception",
+    "telemetry_reading",
+    "position_fix",
+    "traceroute_hop",
+    "map_report",
+)
+
+HYPERTABLE_TABLES = frozenset(
+    {
+        "packet_history",
+        "packet_reception",
+        "telemetry_reading",
+        "position_fix",
+        "traceroute_hop",
+        "map_report",
+    }
 )
 
 BOOL_COLUMNS: dict[str, frozenset[str]] = {
@@ -49,6 +65,7 @@ BOOL_COLUMNS: dict[str, frozenset[str]] = {
         {"processed_successfully", "via_mqtt", "want_ack", "pki_encrypted"}
     ),
     "node_info": frozenset({"is_licensed"}),
+    "map_report": frozenset({"has_default_channel", "has_opted_report_location"}),
 }
 
 BLOB_COLUMNS: dict[str, frozenset[str]] = {
@@ -112,11 +129,16 @@ FLOAT_COLUMNS: dict[str, frozenset[str]] = {
         {"snr_sum", "snr_min", "snr_max", "last_seen"}
     ),
     "route_day_rollup": frozenset({"snr_avg_sum", "last_seen"}),
+    "packet_reception": frozenset({"timestamp", "snr"}),
+    "telemetry_reading": frozenset({"timestamp", "value"}),
+    "position_fix": frozenset({"timestamp", "latitude", "longitude"}),
+    "traceroute_hop": frozenset({"timestamp", "snr"}),
+    "map_report": frozenset({"timestamp", "latitude", "longitude"}),
 }
 
 _HASHED_IDS: set[str] = set()
 
-# Filled by the PostgreSQL trigger; never copied from SQLite.
+# Written from unix timestamp during COPY; never copied from SQLite.
 SKIP_DEST_COLUMNS = frozenset({"observed_at"})
 
 
@@ -338,7 +360,7 @@ def _copy_table(
             break
         converted = [convert_row(plan.name, columns, row) for row in batch]
         copy_columns = columns
-        if plan.name == "packet_history":
+        if plan.name in HYPERTABLE_TABLES:
             # Timescale routes on observed_at before triggers run, so COPY
             # must carry the partition key instead of relying on the trigger.
             ts_index = columns.index("timestamp")

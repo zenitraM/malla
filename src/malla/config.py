@@ -70,6 +70,31 @@ class AppConfig:
     # Number of hours after which to delete old data (0 = never delete)
     data_retention_hours: int = 0
 
+    # Optional decoded history tables. Off by default so existing instances
+    # keep writing only packet_history. Each table has its own node filter
+    # and TTL. Empty node_ids and name_regex keep every node.
+    store_packet_reception: bool = False
+    store_telemetry: bool = False
+    store_position: bool = False
+    store_traceroute: bool = False
+    store_map_report: bool = False
+    derived_decode_mode: str = "background"
+    packet_reception_ttl_hours: int = 2160
+    telemetry_ttl_hours: int = 8760
+    position_ttl_hours: int = 4320
+    traceroute_ttl_hours: int = 2160
+    map_report_ttl_hours: int = 4320
+    packet_reception_node_ids: str = ""
+    packet_reception_name_regex: str = ""
+    telemetry_node_ids: str = ""
+    telemetry_name_regex: str = ""
+    position_node_ids: str = ""
+    position_name_regex: str = ""
+    traceroute_node_ids: str = ""
+    traceroute_name_regex: str = ""
+    map_report_node_ids: str = ""
+    map_report_name_regex: str = ""
+
     # Reverse proxy settings
     # Comma-separated IPs of trusted reverse proxies. When set, ProxyFix trusts
     # one trusted proto hop, and Gunicorn is configured to accept forwarded

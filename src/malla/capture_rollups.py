@@ -553,13 +553,13 @@ def _upsert_endpoint_sql() -> str:
 
 
 def _merge_position_window(conn: sqlite3.Connection, lo: int, hi: int) -> int:
-    from meshtastic import mesh_pb2
+    from .utils.reported_position import decode_reported_position
 
     rows = conn.execute(
         """
-        SELECT id, timestamp, from_node_id, raw_payload, gateway_id
+        SELECT id, timestamp, from_node_id, raw_payload, gateway_id, portnum
         FROM packet_history
-        WHERE id > ? AND id <= ? AND portnum = 3
+        WHERE id > ? AND id <= ? AND portnum IN (3, 73)
           AND raw_payload IS NOT NULL AND from_node_id IS NOT NULL
         """,
         (lo, hi),
@@ -568,28 +568,23 @@ def _merge_position_window(conn: sqlite3.Connection, lo: int, hi: int) -> int:
         return 0
 
     # Latest per node within the window by (timestamp, id) - mirrors the
-    # legacy window-argmax tie-breaking.
+    # legacy window-argmax tie-breaking. Opted-in MapReports count as a fix
+    # so nodes that only publish /2/map/ still appear on the map.
     best: dict[int, tuple[float, int, tuple]] = {}
-    for packet_id, ts, node_id, payload, gateway_id in rows:
-        try:
-            position = mesh_pb2.Position()
-            position.ParseFromString(payload)
-        except Exception:
+    for packet_id, ts, node_id, payload, gateway_id, portnum in rows:
+        decoded = decode_reported_position(portnum, payload)
+        if decoded is None:
             continue  # undecodable payload: leave any older rollup row intact
-        # Same normalisation as the legacy read path (0 -> None, truthiness).
-        latitude = position.latitude_i / 1e7 if position.latitude_i else None
-        longitude = position.longitude_i / 1e7 if position.longitude_i else None
-        altitude = position.altitude or None
         values = (
             int(node_id),
             float(ts),
             int(packet_id),
             gateway_id,
-            latitude,
-            longitude,
-            altitude,
-            getattr(position, "precision_bits", None),
-            getattr(position, "sats_in_view", None),
+            decoded["latitude"],
+            decoded["longitude"],
+            decoded["altitude"],
+            decoded["precision_bits"],
+            decoded["sats_in_view"],
         )
         key = (float(ts), int(packet_id))
         if node_id not in best or key > best[node_id][:2]:

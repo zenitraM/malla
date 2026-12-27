@@ -66,6 +66,7 @@ malla-web-gunicorn = "malla.wsgi:main"
 malla-capture = "malla.mqtt_capture:main"
 malla-migrate = "malla.migrations.cli:main"
 malla-migrate-to-postgres = "malla.database.sqlite_to_postgres:main"
+malla-backfill-derived = "malla.derived_backfill:main"
 
 [project.optional-dependencies]
 dev = [

@@ -751,7 +751,7 @@ _NODE_SIGNAL_JOIN = """
 
 _NODE_POSITION_EXPR = (
     "(EXISTS (SELECT 1 FROM packet_history pp"
-    " WHERE pp.portnum = 3 AND pp.raw_payload IS NOT NULL"
+    " WHERE pp.portnum IN (3, 73) AND pp.raw_payload IS NOT NULL"
     " AND pp.from_node_id = ni.node_id))"
 )
 # Position existence is expressed as a correlated EXISTS against the existing
