@@ -20,6 +20,7 @@ from ..config import get_config
 from ..utils.decryption import try_decrypt_mesh_packet
 from ..utils.formatting import format_time_ago
 from ..utils.node_utils import convert_node_id, get_bulk_node_short_names
+from . import dialect
 from ..utils.signal_quality import (
     is_plausible_rssi,
     is_plausible_snr,
@@ -40,7 +41,7 @@ def _pinned_index_hint(name: str) -> str:
     index`` during that window. Dropping the pin keeps the page serving with
     a worse (planner-chosen) plan instead. Cached probe, no steady-state cost.
     """
-    return f"INDEXED BY {name}" if pinned_index_available(name) else ""
+    return dialect.indexed_by(name, available=pinned_index_available(name))
 
 
 # Telemetry series shown on the node detail page are discovered from the
@@ -367,9 +368,9 @@ class DashboardRepository:
                     COUNT(CASE WHEN timestamp > ? THEN 1 END) as recent_packets,
                     AVG(CASE WHEN {rssi_valid_sql()} THEN rssi END) as avg_rssi,
                     AVG(CASE WHEN {snr_valid_sql()} THEN snr END) as avg_snr,
-                    SUM(CASE WHEN processed_successfully = 1 THEN 1 ELSE 0 END) as successful_packets,
+                    SUM(CASE WHEN processed_successfully IS TRUE THEN 1 ELSE 0 END) as successful_packets,
                     CASE WHEN COUNT(*) > 0
-                         THEN ROUND(SUM(CASE WHEN processed_successfully = 1 THEN 1 ELSE 0 END) * 100.0 / COUNT(*), 1)
+                         THEN ROUND(SUM(CASE WHEN processed_successfully IS TRUE THEN 1 ELSE 0 END) * 100.0 / COUNT(*), 1)
                          ELSE 0 END as success_rate
                 FROM packet_history
                 WHERE timestamp > ?{gateway_filter}
@@ -573,7 +574,7 @@ def _traceroute_history_conditions(
         params.append(filters["primary_channel"])
 
     if filters.get("processed_successfully_only"):
-        conditions.append("processed_successfully = 1")
+        conditions.append("processed_successfully IS TRUE")
 
     # Add search functionality
     if search:
@@ -622,6 +623,12 @@ class PacketRepository:
             cursor.execute("SELECT raw_service_envelope FROM packet_history LIMIT 0")
             return True
         except Exception:
+            conn = getattr(cursor, "connection", None)
+            if conn is not None:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
             return False
 
     @staticmethod
@@ -784,7 +791,7 @@ class PacketRepository:
                         payload_length, processed_successfully, raw_payload,
                         via_mqtt, want_ack, priority, delayed, channel_index, rx_time,
                         pki_encrypted, next_hop, relay_node, tx_after,
-                        datetime(timestamp, 'unixepoch') as timestamp_str,
+                        {dialect.unix_datetime("timestamp")} as timestamp_str,
                         (hop_start - hop_limit) as hop_count
                     FROM packet_history
                     {where_clause}
@@ -1043,7 +1050,7 @@ class PacketRepository:
                         payload_length, processed_successfully, raw_payload,
                         via_mqtt, want_ack, priority, delayed, channel_index, rx_time,
                         pki_encrypted, next_hop, relay_node, tx_after,
-                        datetime(timestamp, 'unixepoch') as timestamp_str,
+                        {dialect.unix_datetime("timestamp")} as timestamp_str,
                         (hop_start - hop_limit) as hop_count
                     FROM packet_history
                     {where_clause}
@@ -1240,7 +1247,7 @@ class PacketRepository:
                         payload_length, processed_successfully, raw_payload,
                         via_mqtt, want_ack, priority, delayed, channel_index, rx_time,
                         pki_encrypted, next_hop, relay_node, tx_after,
-                        datetime(timestamp, 'unixepoch') as timestamp_str
+                        {dialect.unix_datetime("timestamp")} as timestamp_str
                     FROM packet_history
                     WHERE id IN ({placeholders})
                     """,
@@ -1370,7 +1377,7 @@ class PacketRepository:
             query = f"""
                 SELECT
                     timestamp, from_node_id, to_node_id, rssi, snr, portnum_name,
-                    datetime(timestamp, 'unixepoch') as timestamp_str
+                    {dialect.unix_datetime("timestamp")} as timestamp_str
                 FROM packet_history
                 {where_clause}
                 ORDER BY timestamp DESC
@@ -1490,7 +1497,7 @@ class PacketRepository:
                     p2.snr as gateway2_snr,
                     (p2.rssi - p1.rssi) as rssi_diff,
                     (p2.snr - p1.snr) as snr_diff,
-                    datetime(p1.timestamp, 'unixepoch') as timestamp_str,
+                    {dialect.unix_datetime("p1.timestamp")} as timestamp_str,
                     ABS(p1.timestamp - p2.timestamp) as time_diff
                 FROM packet_history p1
                 INNER JOIN packet_history p2 ON (
@@ -1662,7 +1669,7 @@ class NodeRepository:
                     "ni.long_name LIKE ?",
                     "ni.short_name LIKE ?",
                     "ni.hw_model LIKE ?",
-                    "printf('!%08x', ni.node_id) LIKE ?",
+                    "" + dialect.node_hex('ni.node_id') + " LIKE ?",
                 ]
                 search_param = f"%{search}%"
                 where_conditions.append("(" + " OR ".join(search_conditions) + ")")
@@ -1752,11 +1759,11 @@ class NodeRepository:
                         ni.role,
                         ni.primary_channel,
                         ni.last_updated,
-                        printf('!%08x', ni.node_id) as hex_id,
+                        {dialect.node_hex("ni.node_id")} as hex_id,
                         COALESCE(stats.packet_count_24h, 0) as packet_count_24h,
                         COALESCE(gstats.gateway_packet_count_24h, 0) as gateway_packet_count_24h,
                         COALESCE(stats.last_packet_time, ni.last_updated) as last_packet_time,
-                        datetime(COALESCE(stats.last_packet_time, ni.last_updated), 'unixepoch') as last_packet_str,
+                        {dialect.unix_datetime("COALESCE(stats.last_packet_time, ni.last_updated)")} as last_packet_str,
                         stats.avg_rssi,
                         stats.avg_snr
                     FROM node_info ni
@@ -1777,7 +1784,7 @@ class NodeRepository:
                                       AND {snr_valid_sql()}
                                      THEN CAST(snr AS FLOAT) END) as avg_snr
                         FROM packet_history {_pinned_index_hint("idx_packet_history_stats")}
-                        WHERE timestamp > (strftime('%s', 'now') - 86400)
+                        WHERE timestamp > ({dialect.unix_now()} - 86400)
                         GROUP BY from_node_id
                     ) stats ON ni.node_id = stats.node_id
                     LEFT JOIN (
@@ -1785,10 +1792,10 @@ class NodeRepository:
                             gateway_id,
                             COUNT(*) as gateway_packet_count_24h
                         FROM packet_history {_pinned_index_hint("idx_packet_history_gateway_stats")}
-                        WHERE timestamp > (strftime('%s', 'now') - 86400)
+                        WHERE timestamp > ({dialect.unix_now()} - 86400)
                           AND gateway_id IS NOT NULL AND gateway_id != ''
                         GROUP BY gateway_id
-                    ) gstats ON gstats.gateway_id = printf('!%08x', ni.node_id)
+                    ) gstats ON gstats.gateway_id = {dialect.node_hex("ni.node_id")}
                     {where_clause}
                     ORDER BY {order_column} {order_dir}
                     LIMIT ? OFFSET ?
@@ -1812,11 +1819,11 @@ class NodeRepository:
                         ni.role,
                         ni.primary_channel,
                         ni.last_updated,
-                        printf('!%08x', ni.node_id) as hex_id,
+                        {dialect.node_hex("ni.node_id")} as hex_id,
                         0 as packet_count_24h,
                         0 as gateway_packet_count_24h,
                         ni.last_updated as last_packet_time,
-                        datetime(ni.last_updated, 'unixepoch') as last_packet_str,
+                        {dialect.unix_datetime("ni.last_updated")} as last_packet_str,
                         NULL as avg_rssi,
                         NULL as avg_snr
                     FROM node_info ni
@@ -2885,12 +2892,12 @@ class NodeRepository:
             )
             SELECT DISTINCT
                 p.from_node_id as node_id,
-                requested_pairs.gateway_node_id as gateway_id,
-                requested_pairs.last_byte as last_byte
+                {dialect.as_bigint("requested_pairs.gateway_node_id")} as gateway_id,
+                {dialect.as_bigint("requested_pairs.last_byte")} as last_byte
             FROM requested_pairs
             JOIN packet_history p {lastbyte_hint}
                 ON p.gateway_id = requested_pairs.gateway_hex
-                AND (p.from_node_id & 0xFF) = requested_pairs.last_byte
+                AND (p.from_node_id & 0xFF) = {dialect.as_bigint("requested_pairs.last_byte")}
             WHERE p.from_node_id IS NOT NULL
                 AND p.hop_start = p.hop_limit
             """
@@ -2903,12 +2910,12 @@ class NodeRepository:
             )
             SELECT DISTINCT
                 p.gateway_id,
-                requested_pairs.gateway_node_id as from_node_id,
-                requested_pairs.last_byte as last_byte
+                {dialect.as_bigint("requested_pairs.gateway_node_id")} as from_node_id,
+                {dialect.as_bigint("requested_pairs.last_byte")} as last_byte
             FROM requested_pairs
             JOIN packet_history p {suffix_hint}
-                ON p.from_node_id = requested_pairs.gateway_node_id
-                AND lower(substr(p.gateway_id, -2)) = requested_pairs.last_byte_hex
+                ON p.from_node_id = {dialect.as_bigint("requested_pairs.gateway_node_id")}
+                AND lower({dialect.suffix2("p.gateway_id")}) = requested_pairs.last_byte_hex
             WHERE p.gateway_id IS NOT NULL
                 AND p.gateway_id LIKE '!%'
                 AND p.hop_start = p.hop_limit
@@ -3090,10 +3097,10 @@ class NodeRepository:
                     ni.long_name,
                     ni.short_name,
                     ni.hw_model,
-                    printf('!%08x', ni.node_id) as hex_id,
+                    """ + dialect.node_hex('ni.node_id') + """ as hex_id,
                     ni.role,
                     ni.primary_channel,
-                    datetime(COALESCE(stats.last_packet, ni.last_updated), 'unixepoch') as last_packet_str,
+                    """ + dialect.unix_datetime('COALESCE(stats.last_packet, ni.last_updated)') + """ as last_packet_str,
                     COALESCE(stats.packet_count_24h, 0) as packet_count_24h,
                     COALESCE(stats.gateway_count, 0) as gateway_count_24h
                 FROM node_info ni
@@ -3104,7 +3111,7 @@ class NodeRepository:
                         MAX(timestamp) as last_packet,
                         COUNT(DISTINCT gateway_id) as gateway_count
                     FROM packet_history
-                    WHERE timestamp >= (strftime('%s', 'now') - 86400)
+                    WHERE timestamp >= (""" + dialect.unix_now() + """ - 86400)
                       AND from_node_id = ?
                     GROUP BY from_node_id
                 ) stats ON ni.node_id = stats.node_id
@@ -3177,7 +3184,7 @@ class NodeRepository:
                     ph.from_node_id as node_id,
                     ni.long_name,
                     ni.short_name,
-                    printf('!%08x', ph.from_node_id) as hex_id,
+                    """ + dialect.node_hex('ph.from_node_id') + """ as hex_id,
                     COUNT(*) as packet_count
                 FROM packet_history ph
                 LEFT JOIN node_info ni ON ph.from_node_id = ni.node_id
@@ -3786,7 +3793,7 @@ class TracerouteRepository:
                 params.append(filters["gateway_id"])
 
             if filters.get("processed_successfully_only"):
-                where_conditions.append("processed_successfully = 1")
+                where_conditions.append("processed_successfully IS TRUE")
 
             where_clause = "WHERE " + " AND ".join(where_conditions)
             query = f"""
@@ -3881,7 +3888,7 @@ class TracerouteRepository:
                         id, timestamp, from_node_id, to_node_id, gateway_id,
                         channel_id, hop_start, hop_limit, rssi, snr, payload_length, raw_payload,
                         processed_successfully, mesh_packet_id,
-                        datetime(timestamp, 'unixepoch') as timestamp_str,
+                        {dialect.unix_datetime("timestamp")} as timestamp_str,
                         (hop_start - hop_limit) AS hop_count
                     FROM packet_history
                     WHERE mesh_packet_id IN ({placeholders})
@@ -4031,7 +4038,7 @@ class TracerouteRepository:
                         id, timestamp, from_node_id, to_node_id, gateway_id,
                         channel_id, hop_start, hop_limit, rssi, snr, payload_length, raw_payload,
                         processed_successfully, mesh_packet_id,
-                        datetime(timestamp, 'unixepoch') as timestamp_str
+                        {dialect.unix_datetime("timestamp")} as timestamp_str
                     FROM packet_history
                     {where_clause}
                     ORDER BY timestamp DESC
@@ -4354,7 +4361,7 @@ class TracerouteRepository:
                         id, timestamp, from_node_id, to_node_id, gateway_id,
                         channel_id, hop_start, hop_limit, rssi, snr, payload_length, raw_payload,
                         processed_successfully, mesh_packet_id,
-                        datetime(timestamp, 'unixepoch') as timestamp_str,
+                        {dialect.unix_datetime("timestamp")} as timestamp_str,
                         (hop_start - hop_limit) AS hop_count
                     FROM packet_history
                     {where_clause}
@@ -4467,7 +4474,7 @@ class TracerouteRepository:
                     id, timestamp, from_node_id, to_node_id, gateway_id,
                     hop_start, hop_limit, rssi, snr, payload_length, raw_payload,
                     processed_successfully,
-                    datetime(timestamp, 'unixepoch') as timestamp_str
+                    """ + dialect.unix_datetime('timestamp') + """ as timestamp_str
                 FROM packet_history
                 WHERE id = ? AND portnum_name = 'TRACEROUTE_APP'
             """
@@ -4608,7 +4615,7 @@ class LocationRepository:
                     ni.hw_model,
                     ni.role,
                     ni.primary_channel,
-                    printf('!%08x', p.node_id) as hex_id
+                    {dialect.node_hex("p.node_id")} as hex_id
                 FROM node_latest_position p
                 LEFT JOIN node_info ni ON p.node_id = ni.node_id
                 WHERE 1=1
@@ -4778,7 +4785,7 @@ class LocationRepository:
                 SELECT
                     timestamp,
                     raw_payload,
-                    datetime(timestamp, 'unixepoch') as timestamp_str
+                    """ + dialect.unix_datetime('timestamp') + """ as timestamp_str
                 FROM packet_history
                 WHERE from_node_id = ?
                 AND portnum = 3  -- POSITION_APP

@@ -27,6 +27,7 @@ from collections import defaultdict
 from typing import Any
 
 from ..utils.geo_utils import calculate_distance
+from . import dialect
 from .connection import get_db_connection, pinned_index_available
 
 logger = logging.getLogger(__name__)
@@ -73,7 +74,7 @@ def _pinned_index_hint(name: str) -> str:
     over millions of rows; a hard pin would raise ``no such index`` for that
     whole window. Same degradation contract as the node-detail queries.
     """
-    return f"INDEXED BY {name}" if pinned_index_available(name) else ""
+    return dialect.indexed_by(name, available=pinned_index_available(name))
 
 
 def _retention_cap_days() -> int:
@@ -154,7 +155,7 @@ def get_node_reach(node_id: int, days: int = DEFAULT_WINDOW_DAYS) -> dict[str, A
         # first heard so a packet straddling midnight is counted once.
         rows = cur.execute(
             f"""
-            SELECT CAST((MIN(p.timestamp) - :day_floor) / 86400 AS INTEGER) AS day,
+            SELECT {dialect.trunc_int("(MIN(p.timestamp) - :day_floor) / 86400")} AS day,
                    COUNT(DISTINCT p.gateway_id) AS n_rx
             FROM packet_history p
             WHERE {packet_where}
@@ -450,7 +451,7 @@ def get_node_reach(node_id: int, days: int = DEFAULT_WINDOW_DAYS) -> dict[str, A
         hop_rows = cur.execute(
             f"""
             SELECT (p.hop_start - p.hop_limit) AS hops,
-                   COUNT(DISTINCT p.mesh_packet_id || '/' || p.gateway_id) AS obs,
+                   COUNT(DISTINCT {dialect.concat("p.mesh_packet_id", "'/'", "p.gateway_id")}) AS obs,
                    AVG(p.snr) AS avg_snr
             FROM packet_history p
             WHERE {packet_where}
@@ -478,8 +479,8 @@ def get_node_reach(node_id: int, days: int = DEFAULT_WINDOW_DAYS) -> dict[str, A
         # variance across days stays visible) and the overall average.
         hour_rows = cur.execute(
             f"""
-            SELECT CAST((MIN(p.timestamp) - :day_floor) / 86400 AS INTEGER) AS day,
-                   CAST(strftime('%H', MIN(p.timestamp), 'unixepoch') AS INTEGER) AS hour,
+            SELECT {dialect.trunc_int("(MIN(p.timestamp) - :day_floor) / 86400")} AS day,
+                   {dialect.trunc_int(dialect.unix_hour("MIN(p.timestamp)"))} AS hour,
                    COUNT(DISTINCT p.gateway_id) AS n_rx
             FROM packet_history p
             WHERE {packet_where}
@@ -566,7 +567,7 @@ def _resolve_gateway_names(cur, gateway_ids: list[str]) -> dict[str, tuple[str, 
     placeholders = ",".join("?" for _ in ints)
     rows = cur.execute(
         f"""
-        SELECT printf('!%08x', node_id) AS gid,
+        SELECT {dialect.node_hex("node_id")} AS gid,
                MAX(long_name) AS long_name,
                MAX(short_name) AS short_name
         FROM node_info
@@ -613,7 +614,7 @@ def _resolve_gateway_positions(
     placeholders = ",".join("?" for _ in ints)
     rows = cur.execute(
         f"""
-        SELECT printf('!%08x', node_id) AS gid, latitude, longitude
+        SELECT {dialect.node_hex("node_id")} AS gid, latitude, longitude
         FROM node_latest_position
         WHERE node_id IN ({placeholders})
           AND latitude IS NOT NULL AND longitude IS NOT NULL

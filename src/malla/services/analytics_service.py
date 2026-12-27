@@ -14,6 +14,7 @@ from typing import Any
 from .. import activity_rollup
 from ..database.repositories import NodeRepository, _pinned_index_hint
 from ..utils.signal_quality import rssi_valid_sql, snr_valid_sql
+from ..database import dialect
 
 logger = logging.getLogger(__name__)
 
@@ -29,10 +30,11 @@ def _signal_index_hint() -> str:
     """
     from ..database.connection import pinned_index_available
 
-    return (
-        "INDEXED BY idx_packet_history_signal_time"
-        if pinned_index_available("idx_packet_history_signal_time")
-        else ""
+    from ..database import dialect
+
+    return dialect.indexed_by(
+        "idx_packet_history_signal_time",
+        available=pinned_index_available("idx_packet_history_signal_time"),
     )
 
 
@@ -234,7 +236,7 @@ class AnalyticsService:
         query = f"""
             SELECT
                 COUNT(*) as total_packets,
-                SUM(CASE WHEN processed_successfully = 1 THEN 1 ELSE 0 END) as successful_packets,
+                SUM(CASE WHEN processed_successfully IS TRUE THEN 1 ELSE 0 END) as successful_packets,
                 AVG(CASE WHEN payload_length IS NOT NULL AND payload_length > 0 THEN payload_length END) as avg_payload_size
             FROM packet_history
             WHERE {where_clause}
@@ -469,7 +471,7 @@ class AnalyticsService:
         underflow_bin = (rssi_underflow_end - (-150)) // 5 - 1
         cursor.execute(
             f"""
-            SELECT MIN(MAX(CAST((rssi + 150) / 5 AS INTEGER), ?), ?) AS bin,
+            SELECT {dialect.least(dialect.greatest(dialect.trunc_int("(rssi + 150) / 5"), "?"), "?")} AS bin,
                    COUNT(*) AS count
             FROM packet_history {signal_hint}
             WHERE {where_clause} AND {rssi_valid_sql()}
@@ -483,7 +485,7 @@ class AnalyticsService:
 
         cursor.execute(
             f"""
-            SELECT CAST((snr + 30.0) / 2 AS INTEGER) AS bin, COUNT(*) AS count
+            SELECT {dialect.trunc_int("(snr + 30.0) / 2")} AS bin, COUNT(*) AS count
             FROM packet_history {signal_hint}
             WHERE {where_clause} AND {snr_valid_sql()} AND {rssi_valid_sql()}
             GROUP BY bin
@@ -592,9 +594,9 @@ class AnalyticsService:
 
         query = f"""
             SELECT
-                strftime('%H', datetime(timestamp, 'unixepoch')) AS hour,
+                {dialect.unix_hour("timestamp")} AS hour,
                 COUNT(*) AS total_packets,
-                SUM(CASE WHEN processed_successfully = 1 THEN 1 ELSE 0 END) AS successful_packets
+                SUM(CASE WHEN processed_successfully IS TRUE THEN 1 ELSE 0 END) AS successful_packets
             FROM packet_history
             WHERE {where_clause}
             GROUP BY hour
@@ -816,7 +818,7 @@ class AnalyticsService:
         cursor.execute(
             f"""
                 SELECT
-                    strftime('%Y-%m-%d %H:00', bucket + ?, 'unixepoch') AS hour_label,
+                    {dialect.unix_hour_label("bucket + ?")} AS hour_label,
                     SUM(total_packets) AS total_packets
                 FROM {activity_rollup.PACKET_TABLE}
                 WHERE bucket >= ? AND bucket < ?
@@ -831,7 +833,7 @@ class AnalyticsService:
         cursor.execute(
             f"""
                 SELECT
-                    strftime('%Y-%m-%d %H:00', bucket + ?, 'unixepoch') AS hour_label,
+                    {dialect.unix_hour_label("bucket + ?")} AS hour_label,
                     COUNT(DISTINCT node_id) AS active_nodes
                 FROM {activity_rollup.NODE_TABLE}
                 WHERE bucket >= ? AND bucket < ?
@@ -846,7 +848,7 @@ class AnalyticsService:
         cursor.execute(
             f"""
                 SELECT
-                    strftime('%Y-%m-%d %H:00', bucket + ?, 'unixepoch') AS hour_label,
+                    {dialect.unix_hour_label("bucket + ?")} AS hour_label,
                     COUNT(DISTINCT gateway_id) AS gateway_count
                 FROM {activity_rollup.GATEWAY_TABLE}
                 WHERE bucket >= ? AND bucket < ?
@@ -870,7 +872,7 @@ class AnalyticsService:
         cursor.execute(
             """
                 SELECT
-                    strftime('%Y-%m-%d %H:00', timestamp + ?, 'unixepoch') AS bucket,
+                    """ + dialect.unix_hour_label('timestamp + ?') + """ AS bucket,
                     COUNT(*) AS total_packets,
                     COUNT(DISTINCT from_node_id) AS active_nodes
                 FROM packet_history
@@ -888,7 +890,7 @@ class AnalyticsService:
         cursor.execute(
             """
                 SELECT
-                    strftime('%Y-%m-%d %H:00', timestamp + ?, 'unixepoch') AS bucket,
+                    """ + dialect.unix_hour_label('timestamp + ?') + """ AS bucket,
                     COUNT(DISTINCT gateway_id) AS gateway_count
                 FROM packet_history
                 WHERE gateway_id IS NOT NULL AND timestamp >= ?
@@ -906,7 +908,7 @@ class AnalyticsService:
         cursor.execute(
             """
                 SELECT
-                    strftime('%Y-%m-%d %H:00', first_seen + ?, 'unixepoch') AS bucket,
+                    """ + dialect.unix_hour_label('first_seen + ?') + """ AS bucket,
                     COUNT(*) AS new_nodes
                 FROM node_info
                 WHERE first_seen >= ?
@@ -996,9 +998,9 @@ class AnalyticsService:
             return stats.setdefault(day, {})
 
         cursor.execute(
-            """
+            f"""
             SELECT
-                date(timestamp + ?, 'unixepoch') AS day,
+                {dialect.unix_date("timestamp + ?")} AS day,
                 COUNT(*) AS total_packets,
                 COUNT(DISTINCT from_node_id) AS active_nodes
             FROM packet_history
@@ -1013,9 +1015,9 @@ class AnalyticsService:
             )
 
         cursor.execute(
-            """
+            f"""
             SELECT
-                date(timestamp + ?, 'unixepoch') AS day,
+                {dialect.unix_date("timestamp + ?")} AS day,
                 COUNT(DISTINCT gateway_id) AS gateway_count
             FROM packet_history
             WHERE gateway_id IS NOT NULL AND timestamp >= ? AND timestamp < ?
@@ -1027,9 +1029,9 @@ class AnalyticsService:
             entry(row["day"]).update(gateway_count=row["gateway_count"])
 
         cursor.execute(
-            """
+            f"""
             SELECT
-                date(first_seen + ?, 'unixepoch') AS day,
+                {dialect.unix_date("first_seen + ?")} AS day,
                 COUNT(*) AS new_nodes
             FROM node_info
             WHERE first_seen >= ? AND first_seen < ?
@@ -1198,7 +1200,7 @@ class AnalyticsService:
                 SELECT
                     COALESCE(gateway_id, 'Unknown') as gateway_id,
                     COUNT(*) as total_packets,
-                    SUM(CASE WHEN processed_successfully = 1 THEN 1 ELSE 0 END) as successful_packets
+                    SUM(CASE WHEN processed_successfully IS TRUE THEN 1 ELSE 0 END) as successful_packets
                 FROM packet_history
                 WHERE {where_clause}
                 GROUP BY gateway_id

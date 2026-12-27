@@ -20,6 +20,7 @@ from src.malla.config import AppConfig
 from src.malla.database.repositories import DashboardRepository, NodeRepository
 from src.malla.web_ui import create_app
 from tests.fixtures.database_fixtures import DatabaseFixtures
+from tests.sqlite_cleanup import unlink_sqlite
 
 
 def _clear_process_caches() -> None:
@@ -124,7 +125,7 @@ def fresh_database_client():
         yield app.test_client()
     finally:
         try:
-            os.unlink(handle.name)
+            unlink_sqlite(handle.name)
         except FileNotFoundError:
             pass
 
@@ -159,7 +160,7 @@ def schema_only_client():
         import os
 
         try:
-            os.unlink(handle.name)
+            unlink_sqlite(handle.name)
         except FileNotFoundError:
             pass
 

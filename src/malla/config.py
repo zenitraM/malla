@@ -37,6 +37,12 @@ class AppConfig:
     # Flask/server settings
     secret_key: str = "dev-secret-key-change-in-production"
     database_file: str = "meshtastic_history.db"
+    # sqlite (default) or postgres. Empty means: postgres if database_url is
+    # set, otherwise sqlite. Corresponding env var: MALLA_DATABASE_BACKEND
+    database_backend: str = ""
+    # PostgreSQL/Timescale URL. Empty keeps SQLite at database_file.
+    # Corresponding env var: MALLA_DATABASE_URL
+    database_url: str = ""
     host: str = "0.0.0.0"
     port: int = 5008
     debug: bool = False
@@ -56,6 +62,9 @@ class AppConfig:
 
     # Logging
     log_level: str = "INFO"
+    # Optional rotating log file. Empty (default) logs to stdout only.
+    # Corresponding env var: MALLA_LOG_FILE
+    log_file: str = ""
 
     # Data cleanup settings
     # Number of hours after which to delete old data (0 = never delete)

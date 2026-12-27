@@ -236,7 +236,7 @@ def try_decrypt_mesh_packet(
                 info["method"] = method
 
             portnum_name = portnums_pb2.PortNum.Name(decoded_data.portnum)
-            logger.info(
+            logger.debug(
                 f"✅ Successfully decrypted packet {packet_id} from {sender_id} with key {key_index + 1}/{len(keys_to_try)}"
                 f"{' (AEAD)' if method == 'ccm' else ''}: {portnum_name}"
             )

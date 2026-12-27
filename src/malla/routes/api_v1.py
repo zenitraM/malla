@@ -33,6 +33,7 @@ from werkzeug.exceptions import HTTPException
 from ..config import get_config
 from ..database.connection import get_db_connection
 from ..database.packet_repository_optimized import PacketRepositoryOptimized
+from ..database import dialect
 from ..database.repositories import (
     NodeRepository,
     PacketRepository,
@@ -727,7 +728,7 @@ _NODE_AGG_JOIN = """
             node_id,
             SUM(packet_count) AS packet_count_24h,
             MAX(last_seen) AS last_packet_time
-        FROM node_hour_rollup INDEXED BY sqlite_autoindex_node_hour_rollup_1
+        FROM node_hour_rollup
         WHERE hour_epoch >= ?
         GROUP BY node_id
     ) AS agg ON agg.node_id = ni.node_id
@@ -742,7 +743,7 @@ _NODE_SIGNAL_JOIN = """
         SELECT
             node_id,
             SUM(direct_snr_sum) / NULLIF(SUM(direct_snr_count), 0) AS avg_snr
-        FROM node_hour_rollup INDEXED BY sqlite_autoindex_node_hour_rollup_1
+        FROM node_hour_rollup
         WHERE hour_epoch >= ?
         GROUP BY node_id
     ) AS sig ON sig.node_id = ni.node_id
@@ -781,10 +782,14 @@ def _node_hour_window() -> int:
     return int((time.time() - _NODE_AGG_WINDOW_SEC) // 3600)
 
 
-_NODE_SELECT = """
+def _node_select() -> str:
+    return (
+        """
     SELECT
         ni.node_id,
-        printf('!%08x', ni.node_id) AS hex_id,
+        """
+        + dialect.node_hex("ni.node_id")
+        + """ AS hex_id,
         ni.long_name,
         ni.short_name,
         ni.hw_model,
@@ -797,6 +802,7 @@ _NODE_SELECT = """
         {battery_select}
     FROM node_info ni
 """
+    )
 
 _NODE_ORDER_EXPRS = {
     "name": "ni.long_name",
@@ -820,7 +826,7 @@ def _node_filters() -> tuple[str, list[Any], dict[str, bool]]:
     if search:
         conditions.append(
             "(ni.long_name LIKE ? OR ni.short_name LIKE ? OR ni.hw_model LIKE ?"
-            " OR printf('!%08x', ni.node_id) LIKE ?)"
+            " OR " + dialect.node_hex('ni.node_id') + " LIKE ?)"
         )
         params.extend([f"%{search}%"] * 4)
 
@@ -958,7 +964,7 @@ def _query_nodes_page(
     order_dir = "DESC" if descending else "ASC"
     joins = _nodes_joins()
     sql = (
-        f"{_NODE_SELECT.format(battery_select='', has_position_expr=_NODE_POSITION_EXPR)} {joins} "
+        f"{_node_select().format(battery_select='', has_position_expr=_NODE_POSITION_EXPR)} {joins} "
         f"{where_sql} ORDER BY {order_expr} {order_dir}, ni.node_id ASC"
     )
     full_params = [*_nodes_join_params(), *params]
@@ -1028,7 +1034,7 @@ def _query_nodes_by_battery(
 
         placeholders = ",".join("?" * len(page_stubs))
         hydrate_sql = (
-            f"{_NODE_SELECT.format(battery_select='', has_position_expr=_NODE_POSITION_EXPR)}"
+            f"{_node_select().format(battery_select='', has_position_expr=_NODE_POSITION_EXPR)}"
             f" {_nodes_joins()}"
             f" WHERE ni.node_id IN ({placeholders})"
         )
@@ -2400,7 +2406,19 @@ def meta_info() -> Response:
 
     database_file = str(cfg.database_file)
     try:
-        db_size = os.path.getsize(database_file)
+        from ..database.backend import using_postgres
+
+        if using_postgres():
+            conn = get_db_connection()
+            try:
+                row = conn.execute(
+                    "SELECT pg_database_size(current_database())"
+                ).fetchone()
+                db_size = int(row[0]) if row else 0
+            finally:
+                conn.close()
+        else:
+            db_size = os.path.getsize(database_file)
     except OSError:
         conn = get_db_connection()
         try:

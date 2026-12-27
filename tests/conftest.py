@@ -14,8 +14,15 @@ from flask import jsonify
 # App creation spawns a best-effort dashboard cache warmer; the test suite
 # drives its own fixtures and must not have background scans racing them.
 os.environ.setdefault("MALLA_DISABLE_CACHE_WARM", "1")
+# The planner-stats bootstrap runs ANALYZE on a daemon thread and keeps the
+# SQLite file locked; Windows cannot unlink the temp database until it exits.
+os.environ.setdefault("MALLA_DISABLE_PLANNER_STATS_BOOTSTRAP", "1")
+# Boot refresh still fills the fixture rollups; the persistent thread would
+# keep reopening the temp SQLite file and block Windows teardown.
+os.environ.setdefault("MALLA_DISABLE_ROLLUP_REFRESH_THREAD", "1")
 
 from malla.config import AppConfig
+from tests.sqlite_cleanup import unlink_sqlite
 
 # Import the application factory
 from src.malla.web_ui import create_app
@@ -120,7 +127,7 @@ class TestFlaskApp:
 
         # Clean up temporary database
         try:
-            os.unlink(self.temp_db.name)
+            unlink_sqlite(self.temp_db.name)
         except FileNotFoundError:
             pass
 
@@ -243,7 +250,7 @@ def temp_database():
 
     # Clean up
     try:
-        os.unlink(temp_db.name)
+        unlink_sqlite(temp_db.name)
     except FileNotFoundError:
         pass
 
@@ -272,7 +279,7 @@ def test_client():
     finally:
         # Clean up temporary database
         try:
-            os.unlink(temp_db.name)
+            unlink_sqlite(temp_db.name)
         except FileNotFoundError:
             pass
 
@@ -324,7 +331,7 @@ def app():
     finally:
         # Clean up temporary database
         try:
-            os.unlink(temp_db.name)
+            unlink_sqlite(temp_db.name)
         except FileNotFoundError:
             pass
 

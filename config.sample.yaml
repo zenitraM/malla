@@ -35,6 +35,11 @@ secret_key: "dev-secret-key-change-in-production"
 # SQLite database file path (relative or absolute)
 database_file: "meshtastic_history.db"
 
+# Backend: sqlite (default) or postgres. Empty selects postgres when
+# database_url is set, otherwise sqlite.
+# database_backend: "sqlite"
+# database_url: "postgresql://malla:malla@127.0.0.1:5432/malla"
+
 # Host interface and port for the web server
 host: "0.0.0.0"
 port: 5008
@@ -43,7 +48,12 @@ port: 5008
 debug: false
 
 # Logging level (DEBUG, INFO, WARNING, ERROR, CRITICAL)
+# Packet contents are logged at DEBUG; INFO keeps startup and error messages.
 # log_level: "INFO"
+
+# Optional rotating log file. Leave empty to log to stdout only (recommended
+# in Docker). When set, the file rotates at 10 MiB and keeps 5 backups.
+# log_file: ""
 
 # ---------------------------------------------------------------------------
 # MQTT capture settings (used by malla-capture)

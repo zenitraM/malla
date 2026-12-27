@@ -117,6 +117,34 @@ def _configure_bulk_ddl_connection(conn: sqlite3.Connection) -> None:
     cursor.execute("PRAGMA synchronous=OFF")
 
 
+def _postgres_schema_results(phase: Phase) -> list[MigrationResult] | None:
+    """Bootstrap PostgreSQL instead of running the SQLite migration runner."""
+    from .database.backend import database_url, using_postgres
+    from .database.pg_schema import bootstrap_postgres
+    from .migrations.base import Status
+
+    if not using_postgres():
+        return None
+    if phase is Phase.SCHEMA:
+        bootstrap_postgres(database_url())
+        return [
+            MigrationResult(
+                name="postgres_schema",
+                phase=Phase.SCHEMA,
+                status=Status.APPLIED,
+                detail="PostgreSQL/Timescale schema ready",
+            )
+        ]
+    return [
+        MigrationResult(
+            name=f"postgres_{phase.value}",
+            phase=phase,
+            status=Status.SKIPPED,
+            detail="PostgreSQL schema is applied in one bootstrap step",
+        )
+    ]
+
+
 def run_phase(
     db_path: str,
     phase: Phase,
@@ -131,6 +159,11 @@ def run_phase(
     advisory lock needs no decision here: it is taken for the schema-changing
     phases only.
     """
+    postgres_results = _postgres_schema_results(phase)
+    if postgres_results is not None:
+        _log_results(postgres_results)
+        return postgres_results
+
     guard = lock if lock is not None else nullcontext()
     with guard:
         conn = sqlite3.connect(db_path, timeout=30.0)
@@ -167,6 +200,11 @@ def run_write_locking_migrations(
     db_path: str, *, lock: threading.Lock | None = None
 ) -> list[MigrationResult]:
     """Apply the BLOCKING migrations: DDL that cannot run while packets are written."""
+    from .database.backend import using_postgres
+
+    if using_postgres():
+        return run_phase(db_path, Phase.BLOCKING, lock=lock)
+
     # Announce the expensive phase with its actual workload: the runner only
     # logs per *migration*, and core_indexes (all packet_history indexes) is
     # one migration that can run for many minutes in silence. Saying "N
@@ -203,7 +241,9 @@ def refresh_activity_buckets(db_path: str, *, lock: threading.Lock) -> int:
     total = 0
     cursor: int | None = None
     while True:
-        conn = sqlite3.connect(db_path, timeout=30.0)
+        from .database.connection import connect_database
+
+        conn = connect_database(timeout=30.0, db_path=db_path)
         try:
             # The resume point and horizon are plain reads (WAL); only the
             # chunk's writes need the writer lock.
@@ -255,7 +295,12 @@ def retry_derived_migrations(db_path: str) -> None:
     and every exception is logged rather than raised — the next tick retries.
     """
     try:
-        conn = sqlite3.connect(db_path, timeout=30.0)
+        from .database.backend import using_postgres
+        from .database.connection import connect_database
+
+        if using_postgres():
+            return
+        conn = connect_database(timeout=30.0, db_path=db_path)
         try:
             configure_connection(conn)
             results = run_migrations(

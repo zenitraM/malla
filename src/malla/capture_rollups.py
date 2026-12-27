@@ -44,6 +44,8 @@ import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from .database import dialect
+
 logger = logging.getLogger(__name__)
 
 #: Environment knob for the refresh cadence; ``0`` disables scheduling.
@@ -74,7 +76,10 @@ _LATEST_TABLES = (
     "traceroute_endpoint",
 )
 
-_HOUR = "CAST(timestamp / 3600 AS INTEGER)"
+
+def _hour_sql() -> str:
+    """Hour index ``timestamp // 3600``. Evaluated per query so the dialect is live."""
+    return dialect.trunc_int("timestamp / 3600")
 
 
 def _direct_snr_cond() -> str:
@@ -162,7 +167,7 @@ def _set_cursor(conn: sqlite3.Connection, name: str, packet_id: int) -> None:
     conn.execute(
         f"INSERT INTO {CURSOR_TABLE} (name, last_packet_id, updated_at) VALUES (?, ?, ?)"
         " ON CONFLICT(name) DO UPDATE SET"
-        " last_packet_id = MAX(last_packet_id, excluded.last_packet_id),"
+        f" last_packet_id = {dialect.greatest('last_packet_id', 'excluded.last_packet_id')},"
         " updated_at = excluded.updated_at",
         (name, int(packet_id), time.time()),
     )
@@ -281,16 +286,17 @@ def _fold_node_hours(
         end = min(start + HOUR_CHUNK, last + 1)
         cursor = conn.execute(
             f"""
-            INSERT OR IGNORE INTO node_hour_rollup
+            {dialect.insert_ignore_into()} node_hour_rollup
                 (hour_epoch, node_id, packet_count, direct_snr_sum,
                  direct_snr_count, last_seen)
-            SELECT {_HOUR}, from_node_id, COUNT(*),
+            SELECT {_hour_sql()}, from_node_id, COUNT(*),
                    SUM(CASE WHEN {direct_cond} THEN CAST(snr AS FLOAT) ELSE 0 END),
                    SUM(CASE WHEN {direct_cond} THEN 1 ELSE 0 END),
                    MAX(timestamp)
             FROM packet_history
             WHERE timestamp >= ? AND timestamp < ? AND from_node_id IS NOT NULL
-            GROUP BY {_HOUR}, from_node_id
+            GROUP BY {_hour_sql()}, from_node_id
+            {dialect.on_conflict_do_nothing()}
             """,
             (start * 3600, end * 3600),
         )
@@ -440,11 +446,12 @@ def _fold_link_days(
 
         for (node_a, node_b), stat in links.items():
             conn.execute(
-                """
-                INSERT OR IGNORE INTO link_day_rollup
+                f"""
+                {dialect.insert_ignore_into()} link_day_rollup
                     (day, node_a, node_b, packet_count, snr_sum, snr_count,
                      snr_min, snr_max, last_seen, last_packet_id)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                {dialect.on_conflict_do_nothing()}
                 """,
                 (
                     day,
@@ -461,11 +468,12 @@ def _fold_link_days(
             )
         for (end_a, end_b), stat in paths.items():
             conn.execute(
-                """
-                INSERT OR IGNORE INTO route_day_rollup
+                f"""
+                {dialect.insert_ignore_into()} route_day_rollup
                     (day, end_a, end_b, path_count, hop_count_sum, snr_avg_sum,
                      last_seen, last_packet_id, last_route)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                {dialect.on_conflict_do_nothing()}
                 """,
                 (
                     day,
@@ -535,12 +543,13 @@ _UPSERT_TELEMETRY = """
            AND excluded.packet_id > node_latest_telemetry.packet_id)
 """
 
-_UPSERT_ENDPOINT = """
-    INSERT INTO traceroute_endpoint (node_id, first_seen, last_seen)
-    VALUES (?, ?, ?)
-    ON CONFLICT(node_id) DO UPDATE SET
-        last_seen = MAX(last_seen, excluded.last_seen)
-"""
+def _upsert_endpoint_sql() -> str:
+    return (
+        "INSERT INTO traceroute_endpoint (node_id, first_seen, last_seen) "
+        "VALUES (?, ?, ?) "
+        "ON CONFLICT(node_id) DO UPDATE SET "
+        f"last_seen = {dialect.greatest('last_seen', 'excluded.last_seen')}"
+    )
 
 
 def _merge_position_window(conn: sqlite3.Connection, lo: int, hi: int) -> int:
@@ -649,8 +658,9 @@ def _merge_endpoint_window(conn: sqlite3.Connection, lo: int, hi: int) -> int:
     ).fetchall()
     folded = 0
     for ts, src, dst, payload in rows:
-        conn.execute(_UPSERT_ENDPOINT, (int(src), float(ts), float(ts)))
-        conn.execute(_UPSERT_ENDPOINT, (int(dst), float(ts), float(ts)))
+        upsert_endpoint = _upsert_endpoint_sql()
+        conn.execute(upsert_endpoint, (int(src), float(ts), float(ts)))
+        conn.execute(upsert_endpoint, (int(dst), float(ts), float(ts)))
         folded += 2
 
         # Route-interior nodes never appear as endpoints, but the traceroute
@@ -666,7 +676,7 @@ def _merge_endpoint_window(conn: sqlite3.Connection, lo: int, hi: int) -> int:
         for node_id in (*route["route_nodes"], *route["route_back"]):
             if node_id is None or node_id == _BROADCAST:
                 continue
-            conn.execute(_UPSERT_ENDPOINT, (int(node_id), float(ts), float(ts)))
+            conn.execute(_upsert_endpoint_sql(), (int(node_id), float(ts), float(ts)))
             folded += 1
     return folded
 
@@ -742,7 +752,9 @@ def run_boot_refresh(
     """
     if not refresh_enabled():
         return False
-    conn = sqlite3.connect(db_path, timeout=lock_timeout_ms / 1000)
+    from .database.connection import connect_database
+
+    conn = connect_database(timeout=lock_timeout_ms / 1000, db_path=db_path)
     try:
         try:
             conn.execute(f"PRAGMA busy_timeout={lock_timeout_ms}")
@@ -750,8 +762,9 @@ def run_boot_refresh(
                 return False
             started = time.monotonic()
             stats = refresh(conn, budget_s=budget_s)
-        except sqlite3.OperationalError as exc:
-            if "locked" in str(exc) or "busy" in str(exc):
+        except Exception as exc:
+            message = str(exc).lower()
+            if "locked" in message or "busy" in message:
                 logger.info("Rollup boot refresh skipped: another writer is active")
                 return False
             raise
@@ -768,8 +781,10 @@ def _refresh_loop(db_path: str) -> None:
     while True:
         delay = interval
         try:
-            conn = sqlite3.connect(
-                db_path, timeout=OPPORTUNISTIC_LOCK_TIMEOUT_MS / 1000
+            from .database.connection import connect_database
+
+            conn = connect_database(
+                timeout=OPPORTUNISTIC_LOCK_TIMEOUT_MS / 1000, db_path=db_path
             )
             try:
                 conn.execute(f"PRAGMA busy_timeout={OPPORTUNISTIC_LOCK_TIMEOUT_MS}")
@@ -780,7 +795,8 @@ def _refresh_loop(db_path: str) -> None:
             finally:
                 conn.close()
         except sqlite3.OperationalError as exc:
-            if "no such table" in str(exc):
+            message = str(exc).lower()
+            if "no such table" in message or "does not exist" in message:
                 # Verify-only web process over a database the capture has not
                 # migrated yet: there is nothing to refresh, and retrying every
                 # interval only buries real failures in the log.
@@ -824,10 +840,16 @@ def prune_before(conn: sqlite3.Connection, cutoff: float) -> int:
     """
     deleted = 0
     for sql, params in (
-        ("DELETE FROM link_day_rollup WHERE day < date(?, 'unixepoch')", (cutoff,)),
-        ("DELETE FROM route_day_rollup WHERE day < date(?, 'unixepoch')", (cutoff,)),
         (
-            "DELETE FROM node_hour_rollup WHERE hour_epoch < CAST(? / 3600 AS INTEGER)",
+            f"DELETE FROM link_day_rollup WHERE day < {dialect.unix_date('?')}",
+            (cutoff,),
+        ),
+        (
+            f"DELETE FROM route_day_rollup WHERE day < {dialect.unix_date('?')}",
+            (cutoff,),
+        ),
+        (
+            f"DELETE FROM node_hour_rollup WHERE hour_epoch < {dialect.trunc_int('? / 3600')}",
             (cutoff,),
         ),
         (

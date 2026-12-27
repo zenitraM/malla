@@ -137,8 +137,15 @@ def _holder_is_alive(holder: str) -> bool:
         os.kill(int(pid_text), 0)
     except ProcessLookupError:
         return False
-    except (PermissionError, OSError):
+    except PermissionError:
         return True  # exists but not ours
+    except OSError as exc:
+        # Windows reports a missing PID as WinError 87 / EINVAL instead of
+        # ProcessLookupError, so a dead holder would otherwise look alive
+        # and the next start could never take the lock over.
+        if os.name == "nt" and getattr(exc, "winerror", None) == 87:
+            return False
+        return True
     # A recycled PID on the same host reads as a live holder; telling reuse
     # apart would need /proc start-time checks, so the staleness timeout is
     # what eventually reaps such a lock.

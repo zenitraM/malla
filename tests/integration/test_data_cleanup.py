@@ -13,6 +13,7 @@ import time
 import pytest
 
 from malla import capture_startup, mqtt_capture
+from tests.sqlite_cleanup import unlink_sqlite
 
 
 class TestDataCleanup:
@@ -169,7 +170,7 @@ class TestDataCleanup:
 
             # Clean up temporary database
             if os.path.exists(temp_db_path):
-                os.unlink(temp_db_path)
+                unlink_sqlite(temp_db_path)
 
     @pytest.mark.integration
     def test_cleanup_disabled(self):
@@ -261,4 +262,4 @@ class TestDataCleanup:
 
             # Clean up temporary database
             if os.path.exists(temp_db_path):
-                os.unlink(temp_db_path)
+                unlink_sqlite(temp_db_path)

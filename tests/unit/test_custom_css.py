@@ -6,6 +6,7 @@ import tempfile
 from malla.config import AppConfig, _clear_config_cache, load_config
 from malla.web_ui import create_app
 from tests.fixtures.database_fixtures import DatabaseFixtures
+from tests.sqlite_cleanup import unlink_sqlite
 
 
 def test_customization_defaults(monkeypatch):
@@ -80,7 +81,7 @@ def test_customization_rendered_into_head():
     finally:
         _clear_config_cache()
         try:
-            os.unlink(db_path)
+            unlink_sqlite(db_path)
         except FileNotFoundError:
             pass
 
@@ -96,6 +97,6 @@ def test_no_customization_markup_when_unset():
     finally:
         _clear_config_cache()
         try:
-            os.unlink(db_path)
+            unlink_sqlite(db_path)
         except FileNotFoundError:
             pass

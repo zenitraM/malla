@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 # Import from the new modular architecture
-from ..database import NodeRepository
+from ..database import NodeRepository, dialect
 from ..services.location_service import LocationService
 from ..services.traceroute_service import TracerouteService
 from ..utils.node_utils import convert_node_id
@@ -190,7 +190,7 @@ class NodeService:
                 raw_payload
             FROM packet_history
             WHERE portnum_name = 'TRACEROUTE_APP'
-            AND processed_successfully = 1
+            AND processed_successfully IS TRUE
             AND raw_payload IS NOT NULL
             AND timestamp >= ?
             AND timestamp <= ?
@@ -259,7 +259,7 @@ class NodeService:
                     node_id,
                     long_name,
                     short_name,
-                    printf('!%08x', node_id) as hex_id
+                    {dialect.node_hex("node_id")} as hex_id
                 FROM node_info
                 WHERE node_id IN ({node_ids_str})
             """

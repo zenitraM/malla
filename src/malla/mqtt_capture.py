@@ -55,6 +55,7 @@ from malla.config import get_config  # Import here to avoid circular import issu
 
 from . import activity_rollup, capture_rollups, capture_startup
 from .ingest_buffer import IngestBuffer
+from .logging_setup import configure_logging
 from .utils.decryption import (
     try_decrypt_mesh_packet as _try_decrypt_mesh_packet,
 )
@@ -77,6 +78,13 @@ MQTT_CLIENT_ID: str | None = _cfg.mqtt_client_id
 # Database file path
 DATABASE_FILE: str = _cfg.database_file
 
+
+def _db_connect(timeout: float = 30.0):
+    """Open the configured SQLite file or PostgreSQL database."""
+    from .database.connection import connect_database
+
+    return connect_database(timeout=timeout, db_path=DATABASE_FILE)
+
 # Decryption keys for secondary channels (optional)
 # Supports multiple comma-separated keys
 DECRYPTION_KEYS: list[str] = _cfg.get_decryption_keys()
@@ -84,12 +92,8 @@ DECRYPTION_KEYS: list[str] = _cfg.get_decryption_keys()
 # Data retention settings
 DATA_RETENTION_HOURS: int = _cfg.data_retention_hours
 
-# Logging configuration – falls back to INFO if an invalid level was supplied
-LOG_LEVEL = _cfg.log_level.upper()
-logging.basicConfig(
-    level=getattr(logging, LOG_LEVEL, logging.INFO),
-    format="%(asctime)s - %(levelname)s - %(message)s",
-)
+# Logging configuration – stdout by default; optional rotating file via log_file
+configure_logging()
 
 # ---------------------------------------------------------------------------
 # Abuse / resource-exhaustion guards
@@ -159,7 +163,7 @@ def load_node_cache() -> None:
     """Load node information from database into memory cache."""
     global node_cache
     with db_lock:
-        conn = sqlite3.connect(DATABASE_FILE, timeout=30.0)
+        conn = _db_connect(timeout=30.0)
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
 
@@ -279,7 +283,7 @@ def update_node_cache(
 
     # Update database using INSERT OR REPLACE to handle existing nodes
     with db_lock:
-        conn = sqlite3.connect(DATABASE_FILE, timeout=30.0)
+        conn = _db_connect(timeout=30.0)
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
 
@@ -540,52 +544,71 @@ def log_packet_to_database(
     tx_after = getattr(mesh_packet, "tx_after", None) if mesh_packet else None
 
     with db_lock:
-        conn = sqlite3.connect(DATABASE_FILE, timeout=30.0)
+        conn = _db_connect(timeout=30.0)
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
 
-        cursor.execute(
-            """
-            INSERT INTO packet_history
-            (timestamp, topic, from_node_id, to_node_id, portnum, portnum_name,
-             gateway_id, channel_id, mesh_packet_id, rssi, snr, hop_limit, hop_start, payload_length,
-             raw_payload, processed_successfully, via_mqtt, want_ack, priority, delayed,
-             channel_index, rx_time, pki_encrypted, next_hop, relay_node, tx_after,
-             message_type, raw_service_envelope, parsing_error)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-            (
-                current_time,
-                topic,
-                from_node_id,
-                to_node_id,
-                portnum,
-                portnum_name,
-                gateway_id,
-                channel_id,
-                mesh_packet_id,
-                rssi,
-                snr,
-                hop_limit,
-                hop_start,
-                payload_length,
-                raw_payload,
-                processed_successfully,
-                via_mqtt,
-                want_ack,
-                priority,
-                delayed,
-                channel_index,
-                rx_time,
-                pki_encrypted,
-                next_hop,
-                relay_node,
-                tx_after,
-                message_type,
-                raw_service_envelope_data,
-                parsing_error,
-            ),
+        from .database.backend import using_postgres
+
+        packet_values = (
+            current_time,
+            topic,
+            from_node_id,
+            to_node_id,
+            portnum,
+            portnum_name,
+            gateway_id,
+            channel_id,
+            mesh_packet_id,
+            rssi,
+            snr,
+            hop_limit,
+            hop_start,
+            payload_length,
+            raw_payload,
+            processed_successfully,
+            via_mqtt,
+            want_ack,
+            priority,
+            delayed,
+            channel_index,
+            rx_time,
+            pki_encrypted,
+            next_hop,
+            relay_node,
+            tx_after,
+            message_type,
+            raw_service_envelope_data,
+            parsing_error,
         )
+        # Timescale routes the hypertable on observed_at before BEFORE INSERT
+        # triggers run, so the partition key must be present in the INSERT.
+        if using_postgres():
+            cursor.execute(
+                """
+                INSERT INTO packet_history
+                (timestamp, observed_at, topic, from_node_id, to_node_id, portnum, portnum_name,
+                 gateway_id, channel_id, mesh_packet_id, rssi, snr, hop_limit, hop_start, payload_length,
+                 raw_payload, processed_successfully, via_mqtt, want_ack, priority, delayed,
+                 channel_index, rx_time, pki_encrypted, next_hop, relay_node, tx_after,
+                 message_type, raw_service_envelope, parsing_error)
+                VALUES (?, to_timestamp(?), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (current_time, current_time, *packet_values[1:]),
+            )
+        else:
+            cursor.execute(
+                """
+                INSERT INTO packet_history
+                (timestamp, topic, from_node_id, to_node_id, portnum, portnum_name,
+                 gateway_id, channel_id, mesh_packet_id, rssi, snr, hop_limit, hop_start, payload_length,
+                 raw_payload, processed_successfully, via_mqtt, want_ack, priority, delayed,
+                 channel_index, rx_time, pki_encrypted, next_hop, relay_node, tx_after,
+                 message_type, raw_service_envelope, parsing_error)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                packet_values,
+            )
 
         conn.commit()
         conn.close()
@@ -596,7 +619,7 @@ def get_packet_history(
 ) -> list[dict[str, Any]]:
     """Get recent packet history from ..database."""
     with db_lock:
-        conn = sqlite3.connect(DATABASE_FILE, timeout=30.0)
+        conn = _db_connect(timeout=30.0)
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
 
@@ -635,7 +658,7 @@ def cleanup_old_data() -> None:
     nodes_deleted = 0
 
     with db_lock:
-        conn = sqlite3.connect(DATABASE_FILE, timeout=30.0)
+        conn = _db_connect(timeout=30.0)
         # The DELETE over a multi-GB table competes with ingest and both
         # rollup refreshers; without an explicit busy_timeout the cleanup's
         # first BEGIN IMMEDIATE during a refresh chunk fails instantly instead
@@ -718,7 +741,7 @@ def cleanup_worker() -> None:
 def get_node_statistics() -> dict[str, Any]:
     """Get statistics about known nodes."""
     with db_lock:
-        conn = sqlite3.connect(DATABASE_FILE, timeout=30.0)
+        conn = _db_connect(timeout=30.0)
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
 
@@ -748,7 +771,9 @@ def get_node_statistics() -> dict[str, Any]:
         # stall packet ingestion as history grows. This is an upper bound; if row
         # deletion (data retention) is ever enabled it slightly overcounts, which
         # is acceptable for a log line.
-        cursor.execute("SELECT seq FROM sqlite_sequence WHERE name = 'packet_history'")
+        from .database.dialect import packet_history_seq_sql
+
+        cursor.execute(packet_history_seq_sql())
         seq_row = cursor.fetchone()
         total_packets = seq_row[0] if seq_row else 0
 
@@ -908,7 +933,7 @@ def process_message(topic: str, payload: bytes) -> None:
                 )
 
             if decryption_successful:
-                logging.info(
+                logging.debug(
                     f"🔓 Successfully decrypted packet from {_sanitize_for_log(get_node_display_name(from_node_id_numeric))}"
                 )
             else:
@@ -948,7 +973,7 @@ def process_message(topic: str, payload: bytes) -> None:
 
             flags_str = f" ({', '.join(flags)})" if flags else ""
 
-            logging.info(
+            logging.debug(
                 f"💬 Text message from {from_node_display} to {to_node_display}{flags_str}: {_sanitize_for_log(text_content, limit=50)}"
             )
             processed_successfully = True
@@ -967,7 +992,7 @@ def process_message(topic: str, payload: bytes) -> None:
             via_mqtt_str = (
                 " (via MQTT)" if getattr(mesh_packet, "via_mqtt", False) else ""
             )
-            logging.info(
+            logging.debug(
                 f"📍 Position from {from_node_display}{via_mqtt_str}: {lat:.5f}, {lon:.5f} (alt: {alt}m)"
             )
             processed_successfully = True
@@ -1016,7 +1041,7 @@ def process_message(topic: str, payload: bytes) -> None:
             via_mqtt_str = (
                 " (via MQTT)" if getattr(mesh_packet, "via_mqtt", False) else ""
             )
-            logging.info(
+            logging.debug(
                 f"ℹ️ NodeInfo for {_sanitize_for_log(node_id_from_payload)} from {from_node_display}{via_mqtt_str}: {_sanitize_for_log(long_name or short_name or 'No name')}"
             )
             processed_successfully = True
@@ -1044,7 +1069,7 @@ def process_message(topic: str, payload: bytes) -> None:
                     if metrics.HasField("voltage")
                     else "N/A"
                 )
-                logging.info(
+                logging.debug(
                     f"📊 Device telemetry from {from_node_display}{via_mqtt_str}: Battery {battery}, Voltage {voltage}"
                 )
             elif telemetry_data.HasField("environment_metrics"):
@@ -1059,11 +1084,11 @@ def process_message(topic: str, payload: bytes) -> None:
                     if metrics.HasField("relative_humidity")
                     else "N/A"
                 )
-                logging.info(
+                logging.debug(
                     f"📊 Environment telemetry from {from_node_display}{via_mqtt_str}: Temp {temp}, Humidity {humidity}"
                 )
             else:
-                logging.info(
+                logging.debug(
                     f"📊 Telemetry from {from_node_display}{via_mqtt_str}: Unknown type"
                 )
 
@@ -1079,7 +1104,7 @@ def process_message(topic: str, payload: bytes) -> None:
             )
 
             # Log MAP_REPORT packet (protobuf structure may not be available)
-            logging.info(
+            logging.debug(
                 f"🗺️ MAP_REPORT from {from_node_display}{via_mqtt_str}: {len(mesh_packet.decoded.payload)} bytes"
             )
 
@@ -1099,15 +1124,15 @@ def process_message(topic: str, payload: bytes) -> None:
             # If this is still UNKNOWN_APP after decryption attempt, note it
             if mesh_packet.decoded.portnum == portnums_pb2.PortNum.UNKNOWN_APP:
                 if is_encrypted_packet:
-                    logging.info(
+                    logging.debug(
                         f"🔒 Encrypted packet {port_name} from {from_node_display}{via_mqtt_str} (decryption failed)"
                     )
                 else:
-                    logging.info(
+                    logging.debug(
                         f"📦 Unknown packet type {port_name} from {from_node_display}{via_mqtt_str}"
                     )
             else:
-                logging.info(
+                logging.debug(
                     f"📦 Packet type {port_name} from {from_node_display}{via_mqtt_str}: {len(mesh_packet.decoded.payload) if hasattr(mesh_packet.decoded, 'payload') else 0} bytes"
                 )
             processed_successfully = True
@@ -1359,12 +1384,15 @@ def main() -> None:
             # blocks writers; readers that race it simply see the pre-checkpoint
             # frame layout and retry their shm read on the next connection.
             try:
-                with db_lock:
-                    ckpt_conn = sqlite3.connect(DATABASE_FILE, timeout=5.0)
-                    try:
-                        ckpt_conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
-                    finally:
-                        ckpt_conn.close()
+                from .database.backend import using_postgres
+
+                if not using_postgres():
+                    with db_lock:
+                        ckpt_conn = sqlite3.connect(DATABASE_FILE, timeout=5.0)
+                        try:
+                            ckpt_conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                        finally:
+                            ckpt_conn.close()
             except sqlite3.Error as exc:
                 logging.debug("WAL checkpoint skipped: %s", exc)
 
@@ -1380,7 +1408,7 @@ def main() -> None:
             # rollup write is idempotent on its natural keys.
             if capture_rollups.refresh_enabled():
                 try:
-                    rollup_conn = sqlite3.connect(DATABASE_FILE, timeout=60.0)
+                    rollup_conn = _db_connect(timeout=60.0)
                     rollup_conn.execute("PRAGMA busy_timeout=30000")
                     try:
                         rollup_stats = capture_rollups.refresh(rollup_conn)
@@ -1401,12 +1429,15 @@ def main() -> None:
             now = time.time()
             if now - last_optimize >= optimize_interval:
                 try:
-                    opt_conn = sqlite3.connect(DATABASE_FILE, timeout=60.0)
-                    opt_conn.execute("PRAGMA busy_timeout=30000")
-                    opt_conn.execute("PRAGMA analysis_limit=1000")
-                    opt_conn.execute("PRAGMA optimize")
-                    opt_conn.close()
-                    logging.debug("Ran PRAGMA optimize to refresh planner stats")
+                    from .database.backend import using_postgres
+
+                    if not using_postgres():
+                        opt_conn = sqlite3.connect(DATABASE_FILE, timeout=60.0)
+                        opt_conn.execute("PRAGMA busy_timeout=30000")
+                        opt_conn.execute("PRAGMA analysis_limit=1000")
+                        opt_conn.execute("PRAGMA optimize")
+                        opt_conn.close()
+                        logging.debug("Ran PRAGMA optimize to refresh planner stats")
                 except Exception as exc:  # noqa: BLE001
                     logging.warning("PRAGMA optimize failed: %s", exc)
                 last_optimize = now

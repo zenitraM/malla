@@ -18,6 +18,8 @@ services:
       - MALLA_HOST=0.0.0.0
       - MALLA_PORT=5008
       - MALLA_DATABASE_FILE=/app/data/meshtastic_history.db
+      - MALLA_DATABASE_BACKEND=${MALLA_DATABASE_BACKEND:-sqlite}
+      - MALLA_DATABASE_URL=${MALLA_DATABASE_URL:-}
       - MALLA_NAME=${MALLA_NAME:-Malla}
       - MALLA_SECRET_KEY=${MALLA_SECRET_KEY:-dev-secret-key-change-in-production}
       # glibc mapea una arena de 64MB por thread y no la devuelve al SO;
@@ -42,6 +44,8 @@ services:
     command: ["/app/.venv/bin/malla-capture"]
     environment:
       - MALLA_DATABASE_FILE=/app/data/meshtastic_history.db
+      - MALLA_DATABASE_BACKEND=${MALLA_DATABASE_BACKEND:-sqlite}
+      - MALLA_DATABASE_URL=${MALLA_DATABASE_URL:-}
       # MQTT Configuration - set these in your .env file
       - MALLA_MQTT_BROKER_ADDRESS=${MALLA_MQTT_BROKER_ADDRESS}
       - MALLA_MQTT_PORT=${MALLA_MQTT_PORT:-1883}
@@ -56,5 +60,19 @@ services:
       # - ./config.yaml:/app/config.yaml:ro
     restart: unless-stopped
 
+  timescaledb:
+    profiles: ["timescale"]
+    image: timescale/timescaledb:2.32.3-pg18
+    environment:
+      POSTGRES_USER: ${MALLA_PG_USER:-malla}
+      POSTGRES_PASSWORD: ${MALLA_PG_PASSWORD:-malla}
+      POSTGRES_DB: ${MALLA_PG_DB:-malla}
+    ports:
+      - "${MALLA_PG_PORT:-5432}:5432"
+    volumes:
+      - malla_timescale:/var/lib/postgresql/data
+    restart: unless-stopped
+
 volumes:
   malla_data:
+  malla_timescale:

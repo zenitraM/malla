@@ -88,6 +88,31 @@ The easiest way to run Malla is using Docker. Pre-built images are available fro
 5. **Access the web UI:**
    - Open http://localhost:5008 in your browser
 
+**PostgreSQL / TimescaleDB (optional):**
+SQLite remains the default. To run capture and web against PostgreSQL 18 with TimescaleDB 2.32.3:
+
+```bash
+# .env
+MALLA_DATABASE_BACKEND=postgres
+MALLA_DATABASE_URL=postgresql://malla:malla@timescaledb:5432/malla
+
+docker-compose --profile timescale up -d
+```
+
+`malla-capture` creates the schema on first start. Existing SQLite files are left unchanged.
+
+To copy a stopped SQLite database into PostgreSQL:
+
+```bash
+malla-migrate-to-postgres --sqlite meshtastic_history.db --url postgresql://malla:malla@127.0.0.1:5432/malla
+# inspect only:
+malla-migrate-to-postgres --sqlite meshtastic_history.db --dry-run
+```
+
+The copy keeps packet ids, converts SQLite 0/1 flags to booleans, and writes `observed_at` from `timestamp` so Timescale can place each row in the right chunk. Non-numeric `mesh_packet_id` values are hashed to a stable integer and logged. If the destination already holds packets, pass `--replace` to truncate Malla tables first.
+
+Fork notes with features worth porting later: [docs/fork-features.md](docs/fork-features.md).
+
 **For development with local code changes:**
 ```bash
 # Edit docker-compose.yml to uncomment the 'build: .' lines
@@ -332,7 +357,8 @@ The following keys are recognised:
 | `host`          | str    | `"0.0.0.0"`                              | Interface to bind the web server to.          | `MALLA_HOST` |
 | `port`          | int    | `5008`                                   | TCP port for the web server.                  | `MALLA_PORT` |
 | `debug`         | bool   | `false`                                  | Run Flask in debug mode (unsafe for prod!).   | `MALLA_DEBUG` |
-| `log_level`     | str    | `"INFO"`                                 | Logging level (DEBUG, INFO, WARNING, ERROR, CRITICAL). | `MALLA_LOG_LEVEL` |
+| `log_level`     | str    | `"INFO"`                                 | Logging level (DEBUG, INFO, WARNING, ERROR, CRITICAL). Packet contents are logged at DEBUG. | `MALLA_LOG_LEVEL` |
+| `log_file`      | str    | `""`                                     | Optional rotating log file. Empty logs to stdout only. When set, the file rotates at 10 MiB and keeps 5 backups. | `MALLA_LOG_FILE` |
 | `mqtt_broker_address` | str | `"127.0.0.1"`                      | MQTT broker hostname or IP address.           | `MALLA_MQTT_BROKER_ADDRESS` |
 | `mqtt_port`     | int    | `1883`                                   | MQTT broker port.                              | `MALLA_MQTT_PORT` |
 | `mqtt_username` | str    | `""`                                     | MQTT broker username (optional).               | `MALLA_MQTT_USERNAME` |
