@@ -602,9 +602,11 @@ def _collect_traceroute_ids(
                     route = [node for node in parsed if isinstance(node, int)]
             except ValueError:
                 route = []
-        if not route and row.get("raw_payload"):
+        if not route and (row.get("route_data") or row.get("raw_payload")):
             try:
-                route_data = parse_traceroute_payload(row["raw_payload"])
+                from ..database.derived_reads import route_data_from_packet
+
+                route_data = route_data_from_packet(row)
                 route = [
                     node
                     for node in (route_data.get("route_nodes") or [])
@@ -750,15 +752,13 @@ _NODE_SIGNAL_JOIN = """
 """
 
 _NODE_POSITION_EXPR = (
-    "(EXISTS (SELECT 1 FROM packet_history pp"
-    " WHERE pp.portnum IN (3, 73) AND pp.raw_payload IS NOT NULL"
-    " AND pp.from_node_id = ni.node_id))"
+    "(EXISTS (SELECT 1 FROM node_latest_position nlp"
+    " WHERE nlp.node_id = ni.node_id))"
 )
-# Position existence is expressed as a correlated EXISTS against the existing
-# covering partial index idx_packet_history_position_lookup_time
-# (portnum, timestamp DESC, from_node_id)
-# WHERE portnum = 3 AND raw_payload IS NOT NULL AND from_node_id IS NOT NULL,
-# instead of a MATERIALIZEd DISTINCT join over the whole table.
+# Latest decoded position, including opted-in MapReports, is maintained by
+# capture_rollups._merge_position_window. The node list must not probe
+# packet_history for has_position: that EXISTS has no time bound, so a
+# hypertable cannot exclude chunks and a 500-row page becomes a table scan.
 
 # Latest device battery per node, from the capture-maintained
 # ``node_latest_telemetry`` rollup (decoded once at refresh time).

@@ -112,7 +112,7 @@ malla-migrate-to-postgres --sqlite meshtastic_history.db --dry-run
 The copy keeps packet ids, converts SQLite 0/1 flags to booleans, and writes `observed_at` from `timestamp` so Timescale can place each row in the right chunk. Non-numeric `mesh_packet_id` values are hashed to a stable integer and logged. If the destination already holds packets, pass `--replace` to truncate Malla tables first.
 
 **Optional decoded history tables:**
-`packet_history` stays the raw archive and the durable queue for optional decoded tables. An instance can additionally store receptions, telemetry, positions, traceroutes and MapReports. Each table has its own enable flag, TTL and node filter (`*_node_ids` allowlist or `*_name_regex`). Empty filters keep every node. Default decode is an async worker (`derived_decode_mode=background`). `live` and `both` remain available. After a migration or after turning a flag on, run `malla-backfill-derived`. Official `/2/map/` reports are documented in [docs/map-report.md](docs/map-report.md).
+`packet_history` stays the raw archive and the durable queue for optional decoded tables. An instance can additionally store receptions, telemetry, positions, traceroutes and MapReports. Each table has its own enable flag, TTL and node filter (`*_node_ids` allowlist or `*_name_regex`). Empty filters keep every node. Default decode is an async worker (`derived_decode_mode=background`). `live` and `both` remain available. After a migration or after turning a flag on, run `malla-backfill-derived`. Once a derived table holds rows, the UI reads that table for the matching views (location history and historical map windows from `position_fix`, telemetry charts from `telemetry_reading`, traceroute routes from `traceroute_hop`, reception/signal views from `packet_reception`, firmware from `map_report`). Empty derived tables keep the SQLite `packet_history` fallback. Official `/2/map/` reports are documented in [docs/map-report.md](docs/map-report.md).
 
 **For development with local code changes:**
 ```bash
@@ -375,6 +375,7 @@ The following keys are recognised:
 | `store_traceroute` | bool | `false` | Store decoded traceroute hops. | `MALLA_STORE_TRACEROUTE` |
 | `store_map_report` | bool | `false` | Store decoded `/2/map/` MapReports, including firmware. | `MALLA_STORE_MAP_REPORT` |
 | `derived_decode_mode` | str | `"background"` | `background` (worker), `live` or `both`. | `MALLA_DERIVED_DECODE_MODE` |
+| `derived_backfill_batch` | int | `2000` | packet_history rows decoded per worker chunk (clamped to 50–5000). | `MALLA_DERIVED_BACKFILL_BATCH` |
 | `trusted_proxy_ips` | str | `null`                              | Comma-separated IPs of trusted reverse proxies. Malla only trusts the configured client-IP header from these exact peers. When running via Gunicorn, these same IPs are passed to `forwarded_allow_ips` so only those peers can forward headers. | `MALLA_TRUSTED_PROXY_IPS` |
 | `trusted_proxy_client_ip_header` | str | `"X-Forwarded-For"`         | Header used to derive the real client IP from a trusted proxy. Recommended for Anubis: `X-Real-IP`. | `MALLA_TRUSTED_PROXY_CLIENT_IP_HEADER` |
 | `otlp_endpoint` | str    | `null`                              | OpenTelemetry endpoint for sending traces (e.g. `http://localhost:4317`). | `MALLA_OTLP_ENDPOINT` |

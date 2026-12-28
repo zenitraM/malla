@@ -94,6 +94,9 @@ class AppConfig:
     traceroute_name_regex: str = ""
     map_report_node_ids: str = ""
     map_report_name_regex: str = ""
+    # packet_history rows decoded per derived-worker chunk. Smaller batches
+    # keep Timescale memory flatter; the worker still catches up over time.
+    derived_backfill_batch: int = 2000
 
     # Reverse proxy settings
     # Comma-separated IPs of trusted reverse proxies. When set, ProxyFix trusts

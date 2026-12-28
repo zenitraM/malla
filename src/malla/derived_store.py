@@ -37,6 +37,14 @@ TABLE_MAP_REPORT = "map_report"
 
 _DECODE_MODES = frozenset({"live", "background", "both"})
 _BACKFILL_BATCH = 2000
+_BACKFILL_BATCH_MIN = 50
+_BACKFILL_BATCH_MAX = 5000
+_PAYLOAD_PORTS = {
+    TABLE_TELEMETRY: frozenset({67}),
+    TABLE_POSITION: frozenset({3, 73}),
+    TABLE_MAP_REPORT: frozenset({73}),
+    TABLE_TRACEROUTE: frozenset({70}),
+}
 _FILTER_FINGERPRINT_KEY = "derived_filter_fingerprint"
 _BACKFILL_CURSOR_KEY = "derived_backfill_cursor"
 _WORKER_IDLE_SECONDS = 1.0
@@ -69,6 +77,28 @@ def background_enabled() -> bool:
 
 def any_table_enabled() -> bool:
     return any(policy.enabled for policy in table_policies().values())
+
+
+def backfill_batch_size(limit: int | None = None) -> int:
+    """Rows per worker chunk. Explicit *limit* wins over the configured batch."""
+    if limit is None:
+        raw = int(
+            getattr(get_config(), "derived_backfill_batch", _BACKFILL_BATCH)
+            or _BACKFILL_BATCH
+        )
+    else:
+        raw = int(limit)
+    return max(_BACKFILL_BATCH_MIN, min(raw, _BACKFILL_BATCH_MAX))
+
+
+def ports_needing_payload() -> frozenset[int]:
+    """Port numbers whose derived write needs ``raw_payload``."""
+    ports: set[int] = set()
+    policies = table_policies()
+    for table, table_ports in _PAYLOAD_PORTS.items():
+        if policies[table].enabled:
+            ports.update(table_ports)
+    return frozenset(ports)
 
 
 def parse_node_ids(raw: str) -> frozenset[int]:
@@ -589,7 +619,7 @@ def backfill_lag(conn: Any) -> int:
     return max(0, packet_history_max_id(conn) - backfill_cursor(conn))
 
 
-def backfill_chunk(conn: Any, *, limit: int = _BACKFILL_BATCH) -> int:
+def backfill_chunk(conn: Any, *, limit: int | None = None) -> int:
     """Decode the next packet_history window into enabled derived tables.
 
     Returns how far the cursor advanced. ``0`` means the worker has caught up
@@ -607,23 +637,34 @@ def backfill_chunk(conn: Any, *, limit: int = _BACKFILL_BATCH) -> int:
     snapshot = packet_history_max_id(conn)
     if snapshot <= cursor:
         return 0
+    chunk = backfill_batch_size(limit)
     rows = conn.execute(
         """
         SELECT id, timestamp, from_node_id, to_node_id, gateway_id, channel_id,
                mesh_packet_id, portnum, portnum_name, rssi, snr, hop_limit,
-               hop_start, relay_node, payload_length, raw_payload,
-               processed_successfully
+               hop_start, relay_node, payload_length, processed_successfully
         FROM packet_history
         WHERE id > ? AND id <= ? AND processed_successfully IS TRUE
         ORDER BY id
         LIMIT ?
         """,
-        (cursor, snapshot, int(limit)),
+        (cursor, snapshot, chunk),
     ).fetchall()
+    payload_ports = ports_needing_payload()
+    payloads: dict[int, Any] = {}
+    need_ids = [int(row[0]) for row in rows if row[7] in payload_ports]
+    if need_ids:
+        placeholders = ",".join("?" * len(need_ids))
+        for payload_row in conn.execute(
+            "SELECT id, raw_payload FROM packet_history"
+            f" WHERE id IN ({placeholders}) AND id > ? AND id <= ?",
+            [*need_ids, cursor, snapshot],
+        ):
+            payloads[int(payload_row[0])] = payload_row[1]
     last_id = cursor
     for row in rows:
         last_id = int(row[0])
-        payload = row[15]
+        payload = payloads.get(int(row[0]))
         if isinstance(payload, memoryview):
             payload = payload.tobytes()
         write_decoded_packet(
@@ -646,7 +687,7 @@ def backfill_chunk(conn: Any, *, limit: int = _BACKFILL_BATCH) -> int:
             raw_payload=payload,
             processed_successfully=True,
         )
-    if len(rows) < int(limit):
+    if len(rows) < chunk:
         last_id = snapshot
     advanced = last_id - cursor
     _meta_set(conn, _BACKFILL_CURSOR_KEY, str(last_id))
@@ -655,7 +696,7 @@ def backfill_chunk(conn: Any, *, limit: int = _BACKFILL_BATCH) -> int:
 
 
 def backfill_until_caught_up(
-    conn: Any, *, limit: int = _BACKFILL_BATCH, max_chunks: int | None = None
+    conn: Any, *, limit: int | None = None, max_chunks: int | None = None
 ) -> int:
     """Run backfill chunks until the cursor reaches MAX(id) or max_chunks."""
     advanced = 0

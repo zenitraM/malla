@@ -818,17 +818,33 @@ def get_node_statistics() -> dict[str, Any]:
         cursor.execute("SELECT COUNT(*) FROM node_info WHERE long_name IS NOT NULL")
         nodes_with_long_names = cursor.fetchone()[0]
 
-        # Recent packet senders (last 24 hours)
-        twenty_four_hours_ago = time.time() - (24 * 3600)
-        cursor.execute(
-            """
-            SELECT COUNT(DISTINCT from_node_id)
-            FROM packet_history
-            WHERE timestamp > ? AND from_node_id IS NOT NULL
-        """,
-            (twenty_four_hours_ago,),
-        )
-        active_nodes_24h = cursor.fetchone()[0]
+        # Recent packet senders (last 24 hours). Prefer the hour rollup so
+        # this 60s log line does not scan packet_history under db_lock.
+        hour_floor = int((time.time() - (24 * 3600)) // 3600)
+        active_nodes_24h = None
+        try:
+            cursor.execute(
+                """
+                SELECT COUNT(DISTINCT node_id)
+                FROM node_hour_rollup
+                WHERE hour_epoch >= ?
+                """,
+                (hour_floor,),
+            )
+            active_nodes_24h = cursor.fetchone()[0]
+        except Exception as rollup_exc:  # noqa: BLE001 - fall back to raw history
+            logging.debug("node_hour_rollup 24h count unavailable: %s", rollup_exc)
+        if active_nodes_24h is None:
+            twenty_four_hours_ago = time.time() - (24 * 3600)
+            cursor.execute(
+                """
+                SELECT COUNT(DISTINCT from_node_id)
+                FROM packet_history
+                WHERE timestamp > ? AND from_node_id IS NOT NULL
+            """,
+                (twenty_four_hours_ago,),
+            )
+            active_nodes_24h = cursor.fetchone()[0]
 
         # Total packets received. Use the AUTOINCREMENT high-water mark from
         # sqlite_sequence (O(1)) instead of COUNT(*) over the whole table, which
@@ -1338,15 +1354,30 @@ def main() -> None:
     # Initialize database and load node cache
     logging.info("Initializing database...")
     startup_step_start = time.time()
-    try:
-        capture_startup.init_database(DATABASE_FILE, lock=db_lock)
-    except (TimeoutError, sqlite3.OperationalError) as exc:
-        logging.error("Database schema migration failed: %s", exc)
-        logging.error(
-            "Another process may be migrating this database. Retry after it "
-            "finishes, or run 'malla-migrate' to see the pending work."
-        )
-        raise SystemExit(2) from exc
+    from .database.backend import using_postgres
+
+    while True:
+        try:
+            capture_startup.init_database(DATABASE_FILE, lock=db_lock)
+            break
+        except (TimeoutError, sqlite3.OperationalError) as exc:
+            if using_postgres():
+                logging.error(
+                    "Database schema migration failed: %s; retrying in 5s", exc
+                )
+                time.sleep(5)
+                continue
+            logging.error("Database schema migration failed: %s", exc)
+            logging.error(
+                "Another process may be migrating this database. Retry after it "
+                "finishes, or run 'malla-migrate' to see the pending work."
+            )
+            raise SystemExit(2) from exc
+        except Exception as exc:  # noqa: BLE001 - postgres recovery must not exit
+            if not using_postgres():
+                raise
+            logging.error("Database schema migration failed: %s; retrying in 5s", exc)
+            time.sleep(5)
     logging.info(
         "Database initialization step finished in %.3fs",
         time.time() - startup_step_start,
@@ -1406,15 +1437,31 @@ def main() -> None:
     # Write-locking migrations (index builds) and their siblings need no
     # concurrent writers; packets received meanwhile sit in ingest_buffer.
     migrations_started = time.time()
-    try:
-        capture_startup.run_write_locking_migrations(DATABASE_FILE, lock=db_lock)
-    except (TimeoutError, sqlite3.OperationalError) as exc:
-        logging.error("Write-locking database migration failed: %s", exc)
-        logging.error(
-            "Another process may be migrating this database. Retry after it "
-            "finishes, or run 'malla-migrate' to see the pending work."
-        )
-        raise SystemExit(2) from exc
+    while True:
+        try:
+            capture_startup.run_write_locking_migrations(DATABASE_FILE, lock=db_lock)
+            break
+        except (TimeoutError, sqlite3.OperationalError) as exc:
+            if using_postgres():
+                logging.error(
+                    "Write-locking database migration failed: %s; retrying in 5s",
+                    exc,
+                )
+                time.sleep(5)
+                continue
+            logging.error("Write-locking database migration failed: %s", exc)
+            logging.error(
+                "Another process may be migrating this database. Retry after it "
+                "finishes, or run 'malla-migrate' to see the pending work."
+            )
+            raise SystemExit(2) from exc
+        except Exception as exc:  # noqa: BLE001 - postgres recovery must not exit
+            if not using_postgres():
+                raise
+            logging.error(
+                "Write-locking database migration failed: %s; retrying in 5s", exc
+            )
+            time.sleep(5)
     drained = ingest_buffer.drain(process_message)
     logging.info(
         "Startup migrations finished in %.3fs; processed %s buffered packets",
@@ -1432,10 +1479,13 @@ def main() -> None:
     capture_startup.start_background_migrations(DATABASE_FILE)
 
     # Print initial statistics
-    stats = get_node_statistics()
-    logging.info(
-        f"Database stats: {stats['total_nodes']} nodes, {stats['total_packets']} packets, {stats['active_nodes_24h']} active nodes (24h)"
-    )
+    try:
+        stats = get_node_statistics()
+        logging.info(
+            f"Database stats: {stats['total_nodes']} nodes, {stats['total_packets']} packets, {stats['active_nodes_24h']} active nodes (24h)"
+        )
+    except Exception as stats_exc:  # noqa: BLE001 - stay up across DB recovery
+        logging.warning("Initial database stats unavailable: %s", stats_exc)
 
     # Start the cleanup thread
     global cleanup_thread
@@ -1462,10 +1512,13 @@ def main() -> None:
         last_optimize = time.time()
         while True:
             time.sleep(60)  # Print stats every minute
-            stats = get_node_statistics()
-            logging.info(
-                f"Stats: {stats['total_nodes']} nodes, {stats['total_packets']} packets, {stats['active_nodes_24h']} active (24h)"
-            )
+            try:
+                stats = get_node_statistics()
+                logging.info(
+                    f"Stats: {stats['total_nodes']} nodes, {stats['total_packets']} packets, {stats['active_nodes_24h']} active (24h)"
+                )
+            except Exception as stats_exc:  # noqa: BLE001 - DB recovery must not exit
+                logging.warning("Database stats unavailable: %s", stats_exc)
 
             # Buckets complete every 15 minutes; normally this is one MAX() on
             # a small table and returns immediately.

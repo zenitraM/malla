@@ -99,6 +99,7 @@ debug: false
 # store_traceroute: false
 # store_map_report: false
 # derived_decode_mode: "background"   # background | live | both
+# derived_backfill_batch: 2000        # worker rows per chunk, 50-5000
 # packet_reception_ttl_hours: 2160
 # telemetry_ttl_hours: 8760
 # position_ttl_hours: 4320

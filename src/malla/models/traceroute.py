@@ -107,6 +107,10 @@ class TraceroutePacket:
         # Parse (or accept pre-parsed) traceroute payload
         if pre_parsed_route_data is not None:
             self.route_data = pre_parsed_route_data
+        elif isinstance(packet_data.get("route_data"), dict):
+            from ..database.derived_reads import route_data_from_packet
+
+            self.route_data = route_data_from_packet(packet_data)
         else:
             self.route_data = self._parse_payload()
 

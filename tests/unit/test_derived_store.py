@@ -11,10 +11,12 @@ from meshtastic import mqtt_pb2, portnums_pb2, telemetry_pb2
 from malla.config import AppConfig, _override_config
 from malla.database.derived_schema import ensure_sqlite_schema
 from malla.derived_store import (
+    backfill_batch_size,
     backfill_chunk,
     backfill_cursor,
     live_enabled,
     parse_node_ids,
+    ports_needing_payload,
     write_decoded_packet,
 )
 
@@ -362,3 +364,54 @@ def test_backfill_honours_table_ttl():
     backfill_chunk(conn)
     assert conn.execute("SELECT COUNT(*) FROM map_report").fetchone()[0] == 0
     assert backfill_cursor(conn) == 3
+
+
+def test_backfill_batch_size_is_configurable_and_clamped():
+    _override_config(AppConfig(derived_backfill_batch=250))
+    assert backfill_batch_size() == 250
+    assert backfill_batch_size(10) == 50
+    assert backfill_batch_size(9000) == 5000
+
+
+def test_reception_only_backfill_does_not_need_payload_ports():
+    _override_config(
+        AppConfig(store_packet_reception=True, derived_decode_mode="background")
+    )
+    assert ports_needing_payload() == frozenset()
+    conn = _conn()
+    conn.execute(
+        """
+        CREATE TABLE packet_history (
+            id INTEGER PRIMARY KEY,
+            timestamp REAL NOT NULL,
+            from_node_id INTEGER,
+            to_node_id INTEGER,
+            gateway_id TEXT,
+            channel_id TEXT,
+            mesh_packet_id INTEGER,
+            portnum INTEGER,
+            portnum_name TEXT,
+            rssi INTEGER,
+            snr REAL,
+            hop_limit INTEGER,
+            hop_start INTEGER,
+            relay_node INTEGER,
+            payload_length INTEGER,
+            raw_payload BLOB,
+            processed_successfully INTEGER
+        )
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO packet_history (
+            id, timestamp, from_node_id, to_node_id, gateway_id, channel_id,
+            mesh_packet_id, portnum, portnum_name, payload_length, raw_payload,
+            processed_successfully
+        ) VALUES (4, ?, 42, 4294967295, '!0000002a', 'LongFast', 0, 1,
+                  'TEXT_MESSAGE_APP', 1, X'78', 1)
+        """,
+        (time.time(),),
+    )
+    backfill_chunk(conn)
+    assert conn.execute("SELECT COUNT(*) FROM packet_reception").fetchone()[0] == 1

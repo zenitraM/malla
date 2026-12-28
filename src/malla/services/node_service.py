@@ -171,60 +171,54 @@ class NodeService:
 
         node_id_int = convert_node_id(node_id)
 
+        from ..database.derived_reads import (
+            attach_traceroute_routes,
+            traceroute_select_sql,
+            traceroute_source,
+        )
+
         conn = get_db_connection()
         cursor = conn.cursor()
 
         # Get recent traceroute packets (same 7-day window as link analysis)
         end_time = datetime.now()
         start_time = end_time - timedelta(days=7)  # Look at last 7 days
+        source = traceroute_source(conn)
+        success_clause = (
+            ""
+            if source != "packet_history"
+            else "AND processed_successfully IS TRUE AND raw_payload IS NOT NULL"
+        )
 
-        query = """
+        query = f"""
             SELECT
-                id,
-                timestamp,
-                from_node_id,
-                to_node_id,
-                gateway_id,
-                hop_start,
-                hop_limit,
-                raw_payload
-            FROM packet_history
+                {traceroute_select_sql(source)}
+            FROM {source}
             WHERE portnum_name = 'TRACEROUTE_APP'
-            AND processed_successfully IS TRUE
-            AND raw_payload IS NOT NULL
+            {success_clause}
             AND timestamp >= ?
             AND timestamp <= ?
         """
 
         cursor.execute(query, (start_time.timestamp(), end_time.timestamp()))
-        packets = cursor.fetchall()
+        packets = [dict(row) for row in cursor.fetchall()]
+        attach_traceroute_routes(conn, packets)
 
         # Track nodes with direct RF hops and their connection counts
         related_nodes = {}
 
         for packet in packets:
-            (
-                packet_id,
-                timestamp,
-                from_node_id,
-                to_node_id,
-                gateway_id,
-                hop_start,
-                hop_limit,
-                raw_payload,
-            ) = packet
-
             try:
-                # Create TraceroutePacket to analyze RF hops
                 packet_data = {
-                    "id": packet_id,
-                    "timestamp": timestamp,
-                    "from_node_id": from_node_id,
-                    "to_node_id": to_node_id,
-                    "gateway_id": gateway_id,
-                    "hop_start": hop_start,
-                    "hop_limit": hop_limit,
-                    "raw_payload": raw_payload,
+                    "id": packet["id"],
+                    "timestamp": packet["timestamp"],
+                    "from_node_id": packet["from_node_id"],
+                    "to_node_id": packet["to_node_id"],
+                    "gateway_id": packet["gateway_id"],
+                    "hop_start": packet["hop_start"],
+                    "hop_limit": packet["hop_limit"],
+                    "raw_payload": packet.get("raw_payload"),
+                    "route_data": packet.get("route_data"),
                 }
 
                 tr_packet = TraceroutePacket(packet_data, resolve_names=False)
@@ -248,7 +242,9 @@ class NodeService:
                         related_nodes[other_node] += 1
 
             except Exception as e:
-                logger.warning(f"Failed to analyze RF hops for packet {packet_id}: {e}")
+                logger.warning(
+                    f"Failed to analyze RF hops for packet {packet.get('id')}: {e}"
+                )
                 continue
 
         # Get node info for all related nodes

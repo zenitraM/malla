@@ -55,12 +55,13 @@ Zusätzlich, unabhängig von den Ableitungs-Flags:
 
 - Capture übernimmt long/short name, Hardware und Rolle aus dem MapReport nach `node_info`.
 - Die Karte, Node-Reach und Traceroute lesen `node_latest_position`. Der Rollup nimmt jetzt auch Port 73, sofern `has_opted_report_location` gesetzt ist und Koordinaten vorhanden sind.
-- Historische Kartenfenster und die Standortshistorie eines Knotens lesen dieselben beiden Ports.
+- Historische Kartenfenster und die Standortshistorie eines Knotens lesen dieselben beiden Ports, solange `position_fix` noch leer ist.
 
 Wenn die Hypertables aktiv sind:
 
 - Wenn `store_position` an ist und `has_opted_report_location` gesetzt ist, landet die gemeldete Position in `position_fix` mit `source = map_report`.
-- Firmware bleibt in `map_report.firmware_version`.
+- Sobald `position_fix` Zeilen hat, lesen Standortshistorie, historische Kartenfenster und die Positionsstatistik diese Tabelle, inklusive der opt-in MapReport-Fixes.
+- Firmware bleibt in `map_report.firmware_version` und erscheint in den Knotendetails, sobald `map_report` Zeilen hat.
 - JSON-Topics unter `/map/<suffix>` bleiben Parse-Fehler in `packet_history` und erzeugen keine `map_report`-Zeile.
 
 `packet_history` bleibt das Roharchiv. Die neuen Tabellen sind per Flag aus, bis die Instanz sie einschaltet.

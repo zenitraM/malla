@@ -491,28 +491,33 @@ class LocationService:
 
             conn = get_db_connection()
             cursor = conn.cursor()
+            from ..database.derived_reads import position_packet_counts
 
-            # Total position packets
-            cursor.execute("""
-                SELECT COUNT(*) as total_count
-                FROM packet_history
-                WHERE portnum = 3  -- POSITION_APP
-                AND raw_payload IS NOT NULL
-            """)
-            total_position_packets = cursor.fetchone()["total_count"]
+            derived_counts = position_packet_counts(conn, twenty_four_hours_ago)
+            if derived_counts is not None:
+                total_position_packets, recent_position_packets = derived_counts
+            else:
+                # Total position packets
+                cursor.execute("""
+                    SELECT COUNT(*) as total_count
+                    FROM packet_history
+                    WHERE portnum = 3  -- POSITION_APP
+                    AND raw_payload IS NOT NULL
+                """)
+                total_position_packets = cursor.fetchone()["total_count"]
 
-            # Recent position packets (last 24 hours)
-            cursor.execute(
-                """
-                SELECT COUNT(*) as recent_count
-                FROM packet_history
-                WHERE portnum = 3  -- POSITION_APP
-                AND raw_payload IS NOT NULL
-                AND timestamp > ?
-            """,
-                (twenty_four_hours_ago,),
-            )
-            recent_position_packets = cursor.fetchone()["recent_count"]
+                # Recent position packets (last 24 hours)
+                cursor.execute(
+                    """
+                    SELECT COUNT(*) as recent_count
+                    FROM packet_history
+                    WHERE portnum = 3  -- POSITION_APP
+                    AND raw_payload IS NOT NULL
+                    AND timestamp > ?
+                """,
+                    (twenty_four_hours_ago,),
+                )
+                recent_position_packets = cursor.fetchone()["recent_count"]
 
             conn.close()
 

@@ -29,6 +29,22 @@ from ..utils.signal_quality import (
 )
 from ..utils.telemetry_fields import field_label, series_meta
 from .connection import get_db_connection, pinned_index_available
+from .derived_reads import (
+    attach_traceroute_routes,
+    drop_success_filter,
+    latest_map_firmware,
+    load_latest_position,
+    load_position_at_timestamp,
+    load_position_history,
+    load_telemetry_rows,
+    load_window_positions,
+    reception_id_column,
+    reception_table,
+    telemetry_series_entry,
+    traceroute_select_sql,
+    traceroute_source,
+    TABLE_RECEPTION,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1373,12 +1389,13 @@ class PacketRepository:
                 params.append(filters["end_time"])
 
             where_clause = "WHERE " + " AND ".join(where_conditions)
+            source = reception_table(conn)
 
             query = f"""
                 SELECT
                     timestamp, from_node_id, to_node_id, rssi, snr, portnum_name,
                     {dialect.unix_datetime("timestamp")} as timestamp_str
-                FROM packet_history
+                FROM {source}
                 {where_clause}
                 ORDER BY timestamp DESC
                 LIMIT 1000
@@ -1401,9 +1418,10 @@ class PacketRepository:
             conn = get_db_connection()
             cursor = conn.cursor()
 
-            cursor.execute("""
+            source = reception_table(conn)
+            cursor.execute(f"""
                 SELECT DISTINCT gateway_id
-                FROM packet_history
+                FROM {source}
                 WHERE gateway_id IS NOT NULL
                 ORDER BY gateway_id
             """)
@@ -1423,9 +1441,10 @@ class PacketRepository:
             conn = get_db_connection()
             cursor = conn.cursor()
 
-            cursor.execute("""
+            source = reception_table(conn)
+            cursor.execute(f"""
                 SELECT COUNT(DISTINCT gateway_id)
-                FROM packet_history
+                FROM {source}
                 WHERE gateway_id IS NOT NULL
             """)
 
@@ -1734,7 +1753,7 @@ class NodeRepository:
                     "long_name": "ni.long_name",
                     "hw_model": "ni.hw_model",
                     "last_updated": "ni.last_updated",
-                    "packet_count_24h": "stats.packet_count_24h",
+                    "packet_count_24h": "COALESCE(stats.packet_count_24h, 0)",
                     "last_packet_time": "COALESCE(stats.last_packet_time, ni.last_updated)",
                 }
                 order_column = order_mappings.get(
@@ -1879,7 +1898,8 @@ class NodeRepository:
             if node_id <= 0:
                 return None
 
-            # Aggregate only packet_history here so SQLite can use the sender-focused index.
+            source = reception_table(conn)
+            packet_id = reception_id_column(source)
             cursor.execute(
                 f"""
                 SELECT
@@ -1894,7 +1914,7 @@ class NodeRepository:
                          AND {snr_valid_sql()} THEN CAST(snr AS FLOAT) END) as avg_snr,
                     AVG(CASE WHEN hop_start IS NOT NULL AND hop_limit IS NOT NULL
                         THEN (hop_start - hop_limit) ELSE NULL END) as avg_hops
-                FROM packet_history
+                FROM {source}
                 WHERE from_node_id = ?
                 """,
                 (node_id,),
@@ -1945,6 +1965,9 @@ class NodeRepository:
                     "avg_snr": None,
                     "avg_hops": None,
                 }
+                firmware = latest_map_firmware(conn, node_id)
+                if firmware:
+                    node_info["firmware_version"] = firmware
                 conn.close()
                 return {
                     "node": node_info,
@@ -1994,15 +2017,18 @@ class NodeRepository:
                 if node_stats_row["avg_hops"]
                 else None,
             }
+            firmware = latest_map_firmware(conn, node_id)
+            if firmware:
+                node_info["firmware_version"] = firmware
 
             # Get recent packets from this node
-            recent_packets_query = """
+            recent_packets_query = f"""
             SELECT
-                p.id, p.timestamp, p.to_node_id, p.gateway_id, p.portnum_name,
+                p.{packet_id} AS id, p.timestamp, p.to_node_id, p.gateway_id, p.portnum_name,
                 p.rssi, p.snr, p.hop_start, p.hop_limit, p.mesh_packet_id,
                 CASE WHEN p.hop_start IS NOT NULL AND p.hop_limit IS NOT NULL
                      THEN (p.hop_start - p.hop_limit) ELSE NULL END as hop_count
-            FROM packet_history p
+            FROM {source} p
             WHERE p.from_node_id = ?
             ORDER BY p.timestamp DESC
             LIMIT 100
@@ -2263,11 +2289,11 @@ class NodeRepository:
             # ------------------------------------------------------------------
             gateway_hex_id = f"!{node_id:08x}"
 
-            reported_packets_query = """
+            reported_packets_query = f"""
             SELECT
-                p.id, p.timestamp, p.from_node_id, p.to_node_id, p.portnum_name,
+                p.{packet_id} AS id, p.timestamp, p.from_node_id, p.to_node_id, p.portnum_name,
                 p.rssi, p.snr, p.hop_start, p.hop_limit
-            FROM packet_history p
+            FROM {source} p
             WHERE p.gateway_id = ? AND (p.from_node_id IS NULL OR p.from_node_id != ?)
             ORDER BY p.timestamp DESC
             LIMIT 100
@@ -3110,7 +3136,7 @@ class NodeRepository:
                         COUNT(*) as packet_count_24h,
                         MAX(timestamp) as last_packet,
                         COUNT(DISTINCT gateway_id) as gateway_count
-                    FROM packet_history
+                    FROM """ + reception_table(conn) + """
                     WHERE timestamp >= (""" + dialect.unix_now() + """ - 86400)
                       AND from_node_id = ?
                     GROUP BY from_node_id
@@ -3221,8 +3247,10 @@ class NodeRepository:
             conn = get_db_connection()
             cursor = conn.cursor()
 
-            # The gateway_id field in packet_history stores the node hex ID prefixed with '!'.
+            # The gateway_id field stores the node hex ID prefixed with '!'.
             gateway_hex_id = f"!{gateway_node_id:08x}"
+            source = reception_table(conn)
+            packet_id = reception_id_column(source)
 
             # First get aggregated statistics per node
             stats_query = f"""
@@ -3239,7 +3267,7 @@ class NodeRepository:
                     MAX(CASE WHEN {snr_valid_sql("p.snr")} THEN CAST(p.snr AS FLOAT) END) as snr_max,
                     MIN(p.timestamp) as first_seen,
                     MAX(p.timestamp) as last_seen
-                FROM packet_history p
+                FROM {source} p
                 LEFT JOIN node_info ni ON ni.node_id = p.from_node_id
                 WHERE p.gateway_id = ?
                   AND p.from_node_id IS NOT NULL
@@ -3259,12 +3287,12 @@ class NodeRepository:
             # valid RSSI but missing SNR must still contribute its RSSI point).
             packets_query = f"""
                 SELECT
-                    p.id AS packet_id,
+                    p.{packet_id} AS packet_id,
                     p.timestamp,
                     p.from_node_id,
                     CASE WHEN {rssi_valid_sql("p.rssi")} THEN p.rssi END AS rssi,
                     CASE WHEN {snr_valid_sql("p.snr")} THEN p.snr END AS snr
-                FROM packet_history p
+                FROM {source} p
                 WHERE p.gateway_id = ?
                   AND p.from_node_id IS NOT NULL
                   AND p.from_node_id != ?
@@ -3354,6 +3382,8 @@ class NodeRepository:
         try:
             conn = get_db_connection()
             cursor = conn.cursor()
+            source = reception_table(conn)
+            packet_id = reception_id_column(source)
 
             # Initialize variables
             stats_rows = []
@@ -3379,7 +3409,7 @@ class NodeRepository:
                         MAX(CASE WHEN {snr_valid_sql("p.snr")} THEN CAST(p.snr AS FLOAT) END) as snr_max,
                         MIN(p.timestamp) as first_seen,
                         MAX(p.timestamp) as last_seen
-                    FROM packet_history p
+                    FROM {source} p
                     LEFT JOIN node_info ni ON ni.node_id = p.from_node_id
                     WHERE p.gateway_id = ?
                       AND p.from_node_id IS NOT NULL
@@ -3409,12 +3439,12 @@ class NodeRepository:
                     placeholders = ",".join(["?"] * len(selected_node_ids))
                     packets_query = f"""
                         SELECT
-                            p.id AS packet_id,
+                            p.{packet_id} AS packet_id,
                             p.timestamp,
                             p.from_node_id,
                             CASE WHEN {rssi_valid_sql("p.rssi")} THEN p.rssi END AS rssi,
                             CASE WHEN {snr_valid_sql("p.snr")} THEN p.snr END AS snr
-                        FROM packet_history p
+                        FROM {source} p
                         WHERE p.gateway_id = ?
                           AND p.from_node_id IS NOT NULL
                           AND p.from_node_id != ?
@@ -3497,7 +3527,7 @@ class NodeRepository:
                         MAX(CASE WHEN {snr_valid_sql("p.snr")} THEN CAST(p.snr AS FLOAT) END) as snr_max,
                         MIN(p.timestamp) as first_seen,
                         MAX(p.timestamp) as last_seen
-                    FROM packet_history p
+                    FROM {source} p
                     WHERE p.from_node_id = ?
                       AND p.gateway_id IS NOT NULL
                       AND p.gateway_id != ?
@@ -3515,12 +3545,12 @@ class NodeRepository:
                 # point).
                 packets_query = f"""
                     SELECT
-                        p.id AS packet_id,
+                        p.{packet_id} AS packet_id,
                         p.timestamp,
                         p.gateway_id,
                         CASE WHEN {rssi_valid_sql("p.rssi")} THEN p.rssi END AS rssi,
                         CASE WHEN {snr_valid_sql("p.snr")} THEN p.snr END AS snr
-                    FROM packet_history p
+                    FROM {source} p
                     WHERE p.from_node_id = ?
                       AND p.gateway_id IS NOT NULL
                       AND p.gateway_id != ?
@@ -3687,6 +3717,7 @@ class NodeRepository:
 
         conn = get_db_connection()
         try:
+            derived_rows = load_telemetry_rows(conn, node_id_int, start_time, end_time)
             cursor = conn.cursor()
             params: list[Any] = [node_id_int]
             time_clause = ""
@@ -3697,50 +3728,62 @@ class NodeRepository:
                 time_clause += " AND timestamp <= ?"
                 params.append(end_time)
 
-            cursor.execute(
-                f"""
-                SELECT timestamp, raw_payload
-                FROM packet_history
-                WHERE from_node_id = ?
-                AND portnum = 67  -- TELEMETRY_APP
-                AND raw_payload IS NOT NULL
-                {time_clause}
-                ORDER BY timestamp ASC
-                """,
-                params,
-            )
-            rows = cursor.fetchall()
+            rows = []
+            if derived_rows is None:
+                cursor.execute(
+                    f"""
+                    SELECT timestamp, raw_payload
+                    FROM packet_history
+                    WHERE from_node_id = ?
+                    AND portnum = 67  -- TELEMETRY_APP
+                    AND raw_payload IS NOT NULL
+                    {time_clause}
+                    ORDER BY timestamp ASC
+                    """,
+                    params,
+                )
+                rows = cursor.fetchall()
         finally:
             conn.close()
 
         series: dict[str, dict[str, Any]] = {}
-        for row in rows:
-            raw = row["raw_payload"]
-            if not raw:
-                continue
-            try:
-                telemetry = telemetry_pb2.Telemetry()
-                telemetry.ParseFromString(raw)
-            except Exception:
-                continue
-
-            ts = row["timestamp"]
-            for value, sub_message, field in _telemetry_values(telemetry):
-                key, unit, group = series_meta(sub_message, field)
+        latest = None
+        if derived_rows is not None:
+            for ts, key, unit, group, value in derived_rows:
                 entry = series.get(key)
                 if entry is None:
-                    entry = {
-                        "label": field_label(key),
-                        "unit": unit,
-                        "group": group,
-                        "points": [],
-                    }
+                    entry = telemetry_series_entry(key, unit, group)
                     series[key] = entry
                 entry["points"].append([ts, round(value, 3)])
+                latest = ts
+        else:
+            for row in rows:
+                raw = row["raw_payload"]
+                if not raw:
+                    continue
+                try:
+                    telemetry = telemetry_pb2.Telemetry()
+                    telemetry.ParseFromString(raw)
+                except Exception:
+                    continue
 
-        # True latest telemetry time (before aggregation, whose last bucket
-        # centre lags the real last reading) — used for the offline note.
-        latest = rows[-1]["timestamp"] if rows else None
+                ts = row["timestamp"]
+                for value, sub_message, field in _telemetry_values(telemetry):
+                    key, unit, group = series_meta(sub_message, field)
+                    entry = series.get(key)
+                    if entry is None:
+                        entry = {
+                            "label": field_label(key),
+                            "unit": unit,
+                            "group": group,
+                            "points": [],
+                        }
+                        series[key] = entry
+                    entry["points"].append([ts, round(value, 3)])
+
+            # True latest telemetry time (before aggregation, whose last bucket
+            # centre lags the real last reading) — used for the offline note.
+            latest = rows[-1]["timestamp"] if rows else None
 
         total = 0
         was_decimated = False
@@ -3777,6 +3820,11 @@ class TracerouteRepository:
             conn = get_db_connection()
             cursor = conn.cursor()
 
+            source = traceroute_source(conn)
+            packet_id = reception_id_column(source)
+            payload_sql = (
+                "NULL AS raw_payload" if source == TABLE_RECEPTION else "raw_payload"
+            )
             where_conditions = ["portnum_name = 'TRACEROUTE_APP'"]
             params: list[Any] = []
 
@@ -3792,21 +3840,21 @@ class TracerouteRepository:
                 where_conditions.append("gateway_id = ?")
                 params.append(filters["gateway_id"])
 
-            if filters.get("processed_successfully_only"):
+            if filters.get("processed_successfully_only") and source != TABLE_RECEPTION:
                 where_conditions.append("processed_successfully IS TRUE")
 
             where_clause = "WHERE " + " AND ".join(where_conditions)
             query = f"""
                 SELECT
-                    id,
+                    {packet_id} AS id,
                     timestamp,
                     from_node_id,
                     to_node_id,
                     gateway_id,
                     hop_start,
                     hop_limit,
-                    raw_payload
-                FROM packet_history
+                    {payload_sql}
+                FROM {source}
                 {where_clause}
                 ORDER BY timestamp DESC
                 LIMIT ?
@@ -3814,6 +3862,7 @@ class TracerouteRepository:
 
             cursor.execute(query, [*params, limit])
             rows = [dict(row) for row in cursor.fetchall()]
+            attach_traceroute_routes(conn, rows)
             conn.close()
             return rows
         except Exception as e:
@@ -3843,14 +3892,17 @@ class TracerouteRepository:
         try:
             conn = get_db_connection()
             cursor = conn.cursor()
+            source = traceroute_source(conn)
+            id_col = reception_id_column(source)
 
             conditions, params = _traceroute_history_conditions(filters, search)
+            conditions = drop_success_filter(conditions, source)
             conditions.extend(("mesh_packet_id IS NOT NULL", "mesh_packet_id != 0"))
             where_clause = "WHERE " + " AND ".join(conditions)
 
             cursor.execute(
                 "SELECT COUNT(DISTINCT mesh_packet_id) "
-                f"FROM packet_history {where_clause}",
+                f"FROM {source} {where_clause}",
                 params,
             )
             total_count = int(cursor.fetchone()[0])
@@ -3858,13 +3910,15 @@ class TracerouteRepository:
             order_expr = _TRACEROUTE_GROUP_SORTS.get(
                 order_by, _TRACEROUTE_GROUP_SORTS["timestamp"]
             )
+            if source == TABLE_RECEPTION and order_expr == "MAX(id)":
+                order_expr = "MAX(packet_id)"
             order_sql = "DESC" if order_dir.lower() == "desc" else "ASC"
 
             # One page of group keys; mesh_packet_id keeps pages stable.
             cursor.execute(
                 f"""
                 SELECT mesh_packet_id, COUNT(*) AS reception_count
-                FROM packet_history
+                FROM {source}
                 {where_clause}
                 GROUP BY mesh_packet_id
                 ORDER BY {order_expr} {order_sql}, mesh_packet_id
@@ -3885,22 +3939,21 @@ class TracerouteRepository:
                 cursor.execute(
                     f"""
                     SELECT
-                        id, timestamp, from_node_id, to_node_id, gateway_id,
-                        channel_id, hop_start, hop_limit, rssi, snr, payload_length, raw_payload,
-                        processed_successfully, mesh_packet_id,
+                        {traceroute_select_sql(source)},
                         {dialect.unix_datetime("timestamp")} as timestamp_str,
                         (hop_start - hop_limit) AS hop_count
-                    FROM packet_history
+                    FROM {source}
                     WHERE mesh_packet_id IN ({placeholders})
                     AND {" AND ".join(conditions)}
-                    ORDER BY timestamp DESC, id DESC
+                    ORDER BY timestamp DESC, {id_col} DESC
                     """,
                     [*mesh_ids, *params],
                 )
 
                 receptions: dict[Any, list[dict[str, Any]]] = {}
-                for row in cursor.fetchall():
-                    packet = dict(row)
+                fetched = [dict(row) for row in cursor.fetchall()]
+                attach_traceroute_routes(conn, fetched)
+                for packet in fetched:
                     receptions.setdefault(packet["mesh_packet_id"], []).append(packet)
 
                 for mesh_id in mesh_ids:  # preserve the exact page order
@@ -3927,7 +3980,9 @@ class TracerouteRepository:
 
                     # Mirror the ungrouped rows' derived route field.
                     representative["route"] = None
-                    if representative.get("raw_payload"):
+                    if representative.get("route_data") or representative.get(
+                        "raw_payload"
+                    ):
                         try:
                             from ..models.traceroute import TraceroutePacket
 
@@ -3980,9 +4035,12 @@ class TracerouteRepository:
         try:
             conn = get_db_connection()
             cursor = conn.cursor()
+            source = traceroute_source(conn)
+            id_col = reception_id_column(source)
 
             # Build WHERE clause (filter fragments shared with the grouped path)
             where_conditions, params = _traceroute_history_conditions(filters, search)
+            where_conditions = drop_success_filter(where_conditions, source)
 
             # Check if route_node filtering is needed
             route_node_filter = filters.get("route_node")
@@ -4035,11 +4093,9 @@ class TracerouteRepository:
                 # Fetch individual packets using efficient ORDER BY timestamp DESC LIMIT
                 query = f"""
                     SELECT
-                        id, timestamp, from_node_id, to_node_id, gateway_id,
-                        channel_id, hop_start, hop_limit, rssi, snr, payload_length, raw_payload,
-                        processed_successfully, mesh_packet_id,
+                        {traceroute_select_sql(source)},
                         {dialect.unix_datetime("timestamp")} as timestamp_str
-                    FROM packet_history
+                    FROM {source}
                     {where_clause}
                     ORDER BY timestamp DESC
                     LIMIT ?
@@ -4048,6 +4104,7 @@ class TracerouteRepository:
                 cursor.execute(query, params + [fetch_limit])
                 rows = cursor.fetchall()
                 individual_packets: list[dict[str, Any]] = [dict(row) for row in rows]
+                attach_traceroute_routes(conn, individual_packets)
 
                 # Group packets in memory by (mesh_packet_id, from_node_id, to_node_id)
                 groups: dict[tuple[Any, Any, Any], list[dict[str, Any]]] = {}
@@ -4197,7 +4254,7 @@ class TracerouteRepository:
                     # Enhanced route display using TraceroutePacket
                     aggregated["route"] = None
                     aggregated["route_display"] = "No route data"
-                    if aggregated.get("raw_payload"):
+                    if aggregated.get("route_data") or aggregated.get("raw_payload"):
                         try:
                             from ..models.traceroute import TraceroutePacket
 
@@ -4334,7 +4391,7 @@ class TracerouteRepository:
 
                 # Get total count (before route filtering)
                 cursor.execute(
-                    f"SELECT COUNT(*) as total FROM packet_history {where_clause}",
+                    f"SELECT COUNT(*) as total FROM {source} {where_clause}",
                     params,
                 )
                 total_count_before_filter = cursor.fetchone()["total"]
@@ -4356,23 +4413,23 @@ class TracerouteRepository:
 
                 order_dir_sql = "DESC" if order_dir.lower() == "desc" else "ASC"
 
+                order_sql = id_col if order_by == "id" else order_by
                 query = f"""
                     SELECT
-                        id, timestamp, from_node_id, to_node_id, gateway_id,
-                        channel_id, hop_start, hop_limit, rssi, snr, payload_length, raw_payload,
-                        processed_successfully, mesh_packet_id,
+                        {traceroute_select_sql(source)},
                         {dialect.unix_datetime("timestamp")} as timestamp_str,
                         (hop_start - hop_limit) AS hop_count
-                    FROM packet_history
+                    FROM {source}
                     {where_clause}
-                    ORDER BY {order_by} {order_dir_sql}
+                    ORDER BY {order_sql} {order_dir_sql}
                     LIMIT ? OFFSET ?
                 """
 
                 cursor.execute(query, params + [fetch_limit, fetch_offset])
+                fetched_packets = [dict(row) for row in cursor.fetchall()]
+                attach_traceroute_routes(conn, fetched_packets)
                 all_packets = []
-                for row in cursor.fetchall():
-                    packet = dict(row)
+                for packet in fetched_packets:
 
                     # Format timestamp if not already formatted
                     if packet["timestamp_str"] is None:
@@ -4386,7 +4443,7 @@ class TracerouteRepository:
 
                     # Extract route data from raw_payload if available
                     packet["route"] = None
-                    if packet.get("raw_payload"):
+                    if packet.get("route_data") or packet.get("raw_payload"):
                         try:
                             from ..models.traceroute import TraceroutePacket
 
@@ -4424,7 +4481,7 @@ class TracerouteRepository:
                             continue
 
                         # Check if the node appears in the route_nodes array
-                        if packet.get("raw_payload"):
+                        if packet.get("route_data") or packet.get("raw_payload"):
                             try:
                                 from ..models.traceroute import TraceroutePacket
 
@@ -4469,22 +4526,35 @@ class TracerouteRepository:
             conn = get_db_connection()
             cursor = conn.cursor()
 
-            query = """
+            source = traceroute_source(conn)
+            id_col = reception_id_column(source)
+            payload_sql = (
+                "NULL AS raw_payload" if source == TABLE_RECEPTION else "raw_payload"
+            )
+            success_sql = (
+                "TRUE AS processed_successfully"
+                if source == TABLE_RECEPTION
+                else "processed_successfully"
+            )
+            query = f"""
                 SELECT
-                    id, timestamp, from_node_id, to_node_id, gateway_id,
-                    hop_start, hop_limit, rssi, snr, payload_length, raw_payload,
-                    processed_successfully,
-                    """ + dialect.unix_datetime('timestamp') + """ as timestamp_str
-                FROM packet_history
-                WHERE id = ? AND portnum_name = 'TRACEROUTE_APP'
+                    {id_col} AS id, timestamp, from_node_id, to_node_id, gateway_id,
+                    hop_start, hop_limit, rssi, snr, payload_length, {payload_sql},
+                    {success_sql},
+                    {dialect.unix_datetime("timestamp")} as timestamp_str
+                FROM {source}
+                WHERE {id_col} = ? AND portnum_name = 'TRACEROUTE_APP'
             """
 
             cursor.execute(query, (packet_id,))
             result = cursor.fetchone()
+            packet = dict(result) if result else None
+            if packet is not None:
+                attach_traceroute_routes(conn, [packet])
 
             conn.close()
 
-            return dict(result) if result else None
+            return packet
 
         except Exception as e:
             logger.error(f"Error getting traceroute details: {e}")
@@ -4674,6 +4744,77 @@ class LocationRepository:
                 # overall. Overlay each node's newest in-window POSITION_APP
                 # or opted-in MAP_REPORT_APP packet on the latest-row metadata.
                 meta_by_node = {loc["node_id"]: loc for loc in locations}
+                window_rows = load_window_positions(
+                    conn,
+                    window_start=window_start,
+                    window_end=window_end,
+                    node_ids=node_ids_params or None,
+                    gateway_id=filters.get("gateway_id"),
+                )
+                if window_rows is not None:
+                    hist_locations = []
+                    missing_meta = [
+                        int(row["node_id"])
+                        for row in window_rows
+                        if int(row["node_id"]) not in meta_by_node
+                    ]
+                    if missing_meta:
+                        placeholders = ",".join("?" * len(missing_meta))
+                        for info in cursor.execute(
+                            "SELECT node_id, long_name, short_name, hw_model, role, "
+                            f"primary_channel, {dialect.node_hex('node_id')} AS hex_id "
+                            f"FROM node_info WHERE node_id IN ({placeholders})",
+                            missing_meta,
+                        ):
+                            display_name = (
+                                info["long_name"]
+                                or info["short_name"]
+                                or f"Node {int(info['node_id']):08x}"
+                            )
+                            meta_by_node[int(info["node_id"])] = {
+                                "display_name": display_name,
+                                "long_name": info["long_name"],
+                                "short_name": info["short_name"],
+                                "hw_model": info["hw_model"],
+                                "role": info["role"],
+                                "primary_channel": info["primary_channel"],
+                                "hex_id": info["hex_id"],
+                            }
+                    for row in window_rows:
+                        node_id = int(row["node_id"])
+                        meta = meta_by_node.get(node_id, {})
+                        hist_locations.append(
+                            {
+                                "node_id": node_id,
+                                "hex_id": meta.get("hex_id") or f"!{node_id:08x}",
+                                "display_name": meta.get("display_name")
+                                or f"Node {node_id:08x}",
+                                "long_name": meta.get("long_name"),
+                                "short_name": meta.get("short_name"),
+                                "hw_model": meta.get("hw_model"),
+                                "role": meta.get("role"),
+                                "primary_channel": meta.get("primary_channel"),
+                                "latitude": row["latitude"],
+                                "longitude": row["longitude"],
+                                "altitude": row["altitude"],
+                                "timestamp": row["timestamp"],
+                                "precision_bits": row["precision_bits"],
+                                "precision_meters": _position_precision_meters(
+                                    row["precision_bits"]
+                                ),
+                                "sats_in_view": row["sats_in_view"],
+                                "gateway_id": row["gateway_id"],
+                            }
+                        )
+                    locations = hist_locations
+                    total_time = time.time() - start_time
+                    logger.info(
+                        "get_node_locations: %.3fs - %d locations",
+                        total_time,
+                        len(locations),
+                    )
+                    conn.close()
+                    return locations
                 hist_conditions = [
                     "portnum IN (3, 73)",
                     "raw_payload IS NOT NULL",
@@ -4774,6 +4915,11 @@ class LocationRepository:
                         int(node_id, 16) if not node_id.isdigit() else int(node_id)
                     )
 
+            derived_history = load_position_history(conn, int(node_id), limit)
+            if derived_history is not None:
+                conn.close()
+                return derived_history
+
             query = """
                 SELECT
                     timestamp,
@@ -4849,6 +4995,11 @@ class LocationRepository:
             else:
                 node_id = int(node_id)
 
+            derived_latest = load_latest_position(conn, node_id)
+            if derived_latest is not False:
+                conn.close()
+                return derived_latest
+
             # Fetch the most recent POSITION_APP packet for this node
             cursor.execute(
                 """
@@ -4890,6 +5041,11 @@ class LocationRepository:
         try:
             conn = get_db_connection()
             cursor = conn.cursor()
+
+            derived_at = load_position_at_timestamp(conn, int(node_id), target_timestamp)
+            if derived_at is not False:
+                conn.close()
+                return derived_at
 
             # First try to get the most recent location before or at the target timestamp
             from ..utils.reported_position import decode_reported_position

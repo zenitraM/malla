@@ -417,7 +417,10 @@ class AnalyticsService:
 
         conn = get_db_connection()
         cursor = conn.cursor()
-        signal_hint = _signal_index_hint()
+        from ..database.derived_reads import reception_table
+
+        source = reception_table(conn)
+        signal_hint = _signal_index_hint() if source == "packet_history" else ""
 
         # Get signal statistics using SQL aggregation. Every branch restricts
         # itself to plausible values: without the guard a single garbage row
@@ -445,7 +448,7 @@ class AnalyticsService:
                 -- otherwise pile a fake spike at 0 in the histogram panel.
                 AVG(CASE WHEN {snr_valid_sql()} AND {rssi_valid_sql()}
                     THEN snr END) as rf_avg_snr
-            FROM packet_history {signal_hint}
+            FROM {source} {signal_hint}
             WHERE {where_clause}
         """,
             params,
@@ -473,7 +476,7 @@ class AnalyticsService:
             f"""
             SELECT {dialect.least(dialect.greatest(dialect.trunc_int("(rssi + 150) / 5"), "?"), "?")} AS bin,
                    COUNT(*) AS count
-            FROM packet_history {signal_hint}
+            FROM {source} {signal_hint}
             WHERE {where_clause} AND {rssi_valid_sql()}
             GROUP BY bin
             """,
@@ -486,7 +489,7 @@ class AnalyticsService:
         cursor.execute(
             f"""
             SELECT {dialect.trunc_int("(snr + 30.0) / 2")} AS bin, COUNT(*) AS count
-            FROM packet_history {signal_hint}
+            FROM {source} {signal_hint}
             WHERE {where_clause} AND {snr_valid_sql()} AND {rssi_valid_sql()}
             GROUP BY bin
             """,

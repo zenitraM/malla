@@ -34,8 +34,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--batch",
         type=int,
-        default=2000,
-        help="packet_history rows decoded per chunk (default: 2000)",
+        default=None,
+        help="packet_history rows decoded per chunk (default: derived_backfill_batch)",
     )
     parser.add_argument(
         "--once",

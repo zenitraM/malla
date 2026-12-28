@@ -75,6 +75,7 @@ services:
       - MALLA_TRACEROUTE_NAME_REGEX=${MALLA_TRACEROUTE_NAME_REGEX:-}
       - MALLA_MAP_REPORT_NODE_IDS=${MALLA_MAP_REPORT_NODE_IDS:-}
       - MALLA_MAP_REPORT_NAME_REGEX=${MALLA_MAP_REPORT_NAME_REGEX:-}
+      - MALLA_DERIVED_BACKFILL_BATCH=${MALLA_DERIVED_BACKFILL_BATCH:-2000}
       - MALLA_DATA_RETENTION_HOURS=${MALLA_DATA_RETENTION_HOURS:-0}
     volumes:
       - malla_data:/app/data
@@ -91,6 +92,7 @@ services:
       POSTGRES_DB: ${MALLA_PG_DB:-malla}
     ports:
       - "${MALLA_PG_PORT:-5432}:5432"
+    mem_limit: ${MALLA_TIMESCALE_MEM_LIMIT:-1280m}
     volumes:
       - malla_timescale:/var/lib/postgresql/data
     restart: unless-stopped
