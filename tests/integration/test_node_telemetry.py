@@ -13,6 +13,7 @@ from malla.database.repositories import NodeRepository
 from malla.services.node_service import NodeService
 from malla.web_ui import create_app
 from tests.fixtures.database_fixtures import DatabaseFixtures
+from tests.sqlite_cleanup import unlink_sqlite
 
 NODE_ID = 0x11223344
 
@@ -74,7 +75,7 @@ def telemetry_client():
     finally:
         _clear_config_cache()
         try:
-            os.unlink(tmp.name)
+            unlink_sqlite(tmp.name)
         except FileNotFoundError:
             pass
 

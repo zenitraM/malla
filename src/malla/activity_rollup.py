@@ -28,6 +28,8 @@ neighbouring buckets inherit the difference.
 
 from __future__ import annotations
 
+from malla.database import dialect
+
 import logging
 import sqlite3
 import time
@@ -156,6 +158,12 @@ def bucket_start(epoch: float) -> int:
     return int(epoch) // BUCKET_SECONDS * BUCKET_SECONDS
 
 
+def _bucket_sql(expr: str = "timestamp") -> str:
+    """SQL for the 15-minute bucket start of *expr*."""
+    width = BUCKET_SECONDS
+    return f"({dialect.trunc_int(f'{expr} / {width}')} * {width})"
+
+
 def latest_bucket(conn: sqlite3.Connection) -> int | None:
     """Newest bucket the store knows about, or ``None`` when it is empty."""
     row = conn.execute(f"SELECT MAX(bucket) FROM {PACKET_TABLE}").fetchone()
@@ -218,7 +226,7 @@ def pending(conn: sqlite3.Connection, *, until: float | None = None) -> bool:
     # parses as "(EXISTS (subq)) EXCEPT ..." and silently always matches.
     row = conn.execute(
         f"SELECT EXISTS (SELECT 1 FROM packet_history ph WHERE ph.timestamp < ?"
-        f" AND NOT EXISTS (SELECT 1 FROM {NODE_TABLE} q WHERE q.bucket = CAST(ph.timestamp / {BUCKET_SECONDS} AS INT) * {BUCKET_SECONDS}))",
+        f" AND NOT EXISTS (SELECT 1 FROM {NODE_TABLE} q WHERE q.bucket = {_bucket_sql('ph.timestamp')}))",
         (end,),
     ).fetchone()[0]
     return bool(row)
@@ -243,29 +251,32 @@ def _aggregate_range(conn: sqlite3.Connection, start: int, end: int) -> int:
     (``INSERT OR IGNORE`` on the primary keys) and set-based per bucket.
     """
     window = (start, end)
-    bucket = f"(CAST(timestamp / {BUCKET_SECONDS} AS INT) * {BUCKET_SECONDS})"
+    bucket = _bucket_sql()
     inserted = 0
 
     cursor = conn.execute(
-        f"INSERT OR IGNORE INTO {PACKET_TABLE} (bucket, total_packets) "
+        f"{dialect.insert_ignore_into()} {PACKET_TABLE} (bucket, total_packets) "
         f"SELECT {bucket} AS bucket, COUNT(*) FROM packet_history "
-        "WHERE timestamp >= ? AND timestamp < ? GROUP BY bucket",
+        "WHERE timestamp >= ? AND timestamp < ? GROUP BY bucket"
+        f"{dialect.on_conflict_do_nothing()}",
         window,
     )
     inserted += cursor.rowcount
 
     cursor = conn.execute(
-        f"INSERT OR IGNORE INTO {NODE_TABLE} (bucket, node_id) "
+        f"{dialect.insert_ignore_into()} {NODE_TABLE} (bucket, node_id) "
         f"SELECT DISTINCT {bucket} AS bucket, from_node_id FROM packet_history "
-        "WHERE timestamp >= ? AND timestamp < ? AND from_node_id IS NOT NULL",
+        "WHERE timestamp >= ? AND timestamp < ? AND from_node_id IS NOT NULL"
+        f"{dialect.on_conflict_do_nothing()}",
         window,
     )
     inserted += cursor.rowcount
 
     cursor = conn.execute(
-        f"INSERT OR IGNORE INTO {GATEWAY_TABLE} (bucket, gateway_id) "
+        f"{dialect.insert_ignore_into()} {GATEWAY_TABLE} (bucket, gateway_id) "
         f"SELECT DISTINCT {bucket} AS bucket, gateway_id FROM packet_history "
-        "WHERE timestamp >= ? AND timestamp < ? AND gateway_id IS NOT NULL",
+        "WHERE timestamp >= ? AND timestamp < ? AND gateway_id IS NOT NULL"
+        f"{dialect.on_conflict_do_nothing()}",
         window,
     )
     inserted += cursor.rowcount
@@ -300,7 +311,7 @@ def resume_bucket(conn: sqlite3.Connection) -> int | None:
         return first_bucket
     resume = newest + BUCKET_SECONDS
     oldest_missing = conn.execute(
-        f"SELECT MIN(b) FROM (SELECT CAST(timestamp / {BUCKET_SECONDS} AS INT) * {BUCKET_SECONDS} AS b FROM packet_history WHERE timestamp < ? EXCEPT SELECT bucket FROM {NODE_TABLE})",
+        f"SELECT MIN(b) FROM (SELECT {_bucket_sql()} AS b FROM packet_history WHERE timestamp < ? EXCEPT SELECT bucket FROM {NODE_TABLE})",
         (bucket_start(time.time()) + BUCKET_SECONDS,),
     ).fetchone()[0]
     if oldest_missing is not None:
@@ -378,7 +389,7 @@ def prune_before(conn: sqlite3.Connection, cutoff: float) -> int:
 
 def _shifted_day(offset_sec: int) -> str:
     """SQL expression mapping a UTC bucket to the viewer's local date."""
-    return f"date(bucket + {int(offset_sec)}, 'unixepoch')"
+    return dialect.unix_date(f"bucket + {int(offset_sec)}")
 
 
 def daily_buckets(
@@ -418,7 +429,7 @@ def daily_buckets(
 def new_nodes_by_day(conn: sqlite3.Connection, window: ViewerWindow) -> dict[str, int]:
     """Nodes first seen in each local day (``node_info`` is small and per-node)."""
     rows = conn.execute(
-        "SELECT date(first_seen + ?, 'unixepoch') AS day, COUNT(*) "
+        f"SELECT {dialect.unix_date('first_seen + ?')} AS day, COUNT(*) "
         "FROM node_info WHERE first_seen >= ? AND first_seen < ? GROUP BY day",
         (window.offset_sec, window.start_utc, window.end_utc),
     ).fetchall()

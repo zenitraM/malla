@@ -18,6 +18,8 @@ services:
       - MALLA_HOST=0.0.0.0
       - MALLA_PORT=5008
       - MALLA_DATABASE_FILE=/app/data/meshtastic_history.db
+      - MALLA_DATABASE_BACKEND=${MALLA_DATABASE_BACKEND:-sqlite}
+      - MALLA_DATABASE_URL=${MALLA_DATABASE_URL:-}
       - MALLA_NAME=${MALLA_NAME:-Malla}
       - MALLA_SECRET_KEY=${MALLA_SECRET_KEY:-dev-secret-key-change-in-production}
       # glibc mapea una arena de 64MB por thread y no la devuelve al SO;
@@ -42,6 +44,8 @@ services:
     command: ["/app/.venv/bin/malla-capture"]
     environment:
       - MALLA_DATABASE_FILE=/app/data/meshtastic_history.db
+      - MALLA_DATABASE_BACKEND=${MALLA_DATABASE_BACKEND:-sqlite}
+      - MALLA_DATABASE_URL=${MALLA_DATABASE_URL:-}
       # MQTT Configuration - set these in your .env file
       - MALLA_MQTT_BROKER_ADDRESS=${MALLA_MQTT_BROKER_ADDRESS}
       - MALLA_MQTT_PORT=${MALLA_MQTT_PORT:-1883}
@@ -50,11 +54,49 @@ services:
       - MALLA_MQTT_TOPIC_PREFIX=${MALLA_MQTT_TOPIC_PREFIX:-msh}
       - MALLA_MQTT_TOPIC_SUFFIX=${MALLA_MQTT_TOPIC_SUFFIX:-/+/+/+/#}
       - MALLA_DEFAULT_CHANNEL_KEY=${MALLA_DEFAULT_CHANNEL_KEY:-}
+      - MALLA_STORE_PACKET_RECEPTION=${MALLA_STORE_PACKET_RECEPTION:-false}
+      - MALLA_STORE_TELEMETRY=${MALLA_STORE_TELEMETRY:-false}
+      - MALLA_STORE_POSITION=${MALLA_STORE_POSITION:-false}
+      - MALLA_STORE_TRACEROUTE=${MALLA_STORE_TRACEROUTE:-false}
+      - MALLA_STORE_MAP_REPORT=${MALLA_STORE_MAP_REPORT:-false}
+      - MALLA_DERIVED_DECODE_MODE=${MALLA_DERIVED_DECODE_MODE:-background}
+      - MALLA_PACKET_RECEPTION_TTL_HOURS=${MALLA_PACKET_RECEPTION_TTL_HOURS:-2160}
+      - MALLA_TELEMETRY_TTL_HOURS=${MALLA_TELEMETRY_TTL_HOURS:-8760}
+      - MALLA_POSITION_TTL_HOURS=${MALLA_POSITION_TTL_HOURS:-4320}
+      - MALLA_TRACEROUTE_TTL_HOURS=${MALLA_TRACEROUTE_TTL_HOURS:-2160}
+      - MALLA_MAP_REPORT_TTL_HOURS=${MALLA_MAP_REPORT_TTL_HOURS:-4320}
+      - MALLA_PACKET_RECEPTION_NODE_IDS=${MALLA_PACKET_RECEPTION_NODE_IDS:-}
+      - MALLA_PACKET_RECEPTION_NAME_REGEX=${MALLA_PACKET_RECEPTION_NAME_REGEX:-}
+      - MALLA_TELEMETRY_NODE_IDS=${MALLA_TELEMETRY_NODE_IDS:-}
+      - MALLA_TELEMETRY_NAME_REGEX=${MALLA_TELEMETRY_NAME_REGEX:-}
+      - MALLA_POSITION_NODE_IDS=${MALLA_POSITION_NODE_IDS:-}
+      - MALLA_POSITION_NAME_REGEX=${MALLA_POSITION_NAME_REGEX:-}
+      - MALLA_TRACEROUTE_NODE_IDS=${MALLA_TRACEROUTE_NODE_IDS:-}
+      - MALLA_TRACEROUTE_NAME_REGEX=${MALLA_TRACEROUTE_NAME_REGEX:-}
+      - MALLA_MAP_REPORT_NODE_IDS=${MALLA_MAP_REPORT_NODE_IDS:-}
+      - MALLA_MAP_REPORT_NAME_REGEX=${MALLA_MAP_REPORT_NAME_REGEX:-}
+      - MALLA_DERIVED_BACKFILL_BATCH=${MALLA_DERIVED_BACKFILL_BATCH:-2000}
+      - MALLA_DATA_RETENTION_HOURS=${MALLA_DATA_RETENTION_HOURS:-0}
     volumes:
       - malla_data:/app/data
       # Optional: mount your own config file (uncomment if you have one)
       # - ./config.yaml:/app/config.yaml:ro
     restart: unless-stopped
 
+  timescaledb:
+    profiles: ["timescale"]
+    image: timescale/timescaledb:2.32.3-pg18
+    environment:
+      POSTGRES_USER: ${MALLA_PG_USER:-malla}
+      POSTGRES_PASSWORD: ${MALLA_PG_PASSWORD:-malla}
+      POSTGRES_DB: ${MALLA_PG_DB:-malla}
+    ports:
+      - "${MALLA_PG_PORT:-5432}:5432"
+    mem_limit: ${MALLA_TIMESCALE_MEM_LIMIT:-1280m}
+    volumes:
+      - malla_timescale:/var/lib/postgresql/data
+    restart: unless-stopped
+
 volumes:
   malla_data:
+  malla_timescale:

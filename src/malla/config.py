@@ -37,6 +37,12 @@ class AppConfig:
     # Flask/server settings
     secret_key: str = "dev-secret-key-change-in-production"
     database_file: str = "meshtastic_history.db"
+    # sqlite (default) or postgres. Empty means: postgres if database_url is
+    # set, otherwise sqlite. Corresponding env var: MALLA_DATABASE_BACKEND
+    database_backend: str = ""
+    # PostgreSQL/Timescale URL. Empty keeps SQLite at database_file.
+    # Corresponding env var: MALLA_DATABASE_URL
+    database_url: str = ""
     host: str = "0.0.0.0"
     port: int = 5008
     debug: bool = False
@@ -56,10 +62,41 @@ class AppConfig:
 
     # Logging
     log_level: str = "INFO"
+    # Optional rotating log file. Empty (default) logs to stdout only.
+    # Corresponding env var: MALLA_LOG_FILE
+    log_file: str = ""
 
     # Data cleanup settings
     # Number of hours after which to delete old data (0 = never delete)
     data_retention_hours: int = 0
+
+    # Optional decoded history tables. Off by default so existing instances
+    # keep writing only packet_history. Each table has its own node filter
+    # and TTL. Empty node_ids and name_regex keep every node.
+    store_packet_reception: bool = False
+    store_telemetry: bool = False
+    store_position: bool = False
+    store_traceroute: bool = False
+    store_map_report: bool = False
+    derived_decode_mode: str = "background"
+    packet_reception_ttl_hours: int = 2160
+    telemetry_ttl_hours: int = 8760
+    position_ttl_hours: int = 4320
+    traceroute_ttl_hours: int = 2160
+    map_report_ttl_hours: int = 4320
+    packet_reception_node_ids: str = ""
+    packet_reception_name_regex: str = ""
+    telemetry_node_ids: str = ""
+    telemetry_name_regex: str = ""
+    position_node_ids: str = ""
+    position_name_regex: str = ""
+    traceroute_node_ids: str = ""
+    traceroute_name_regex: str = ""
+    map_report_node_ids: str = ""
+    map_report_name_regex: str = ""
+    # packet_history rows decoded per derived-worker chunk. Smaller batches
+    # keep Timescale memory flatter; the worker still catches up over time.
+    derived_backfill_batch: int = 2000
 
     # Reverse proxy settings
     # Comma-separated IPs of trusted reverse proxies. When set, ProxyFix trusts

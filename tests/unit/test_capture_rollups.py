@@ -227,6 +227,39 @@ class TestCursorResume:
         assert row[0] == pytest.approx(52.0)
         assert row[1] == max_id
 
+    def test_opted_in_map_report_updates_latest_position(self, rolled_db):
+        from meshtastic import mqtt_pb2
+
+        now = time.time()
+        conn = sqlite3.connect(rolled_db)
+        report = mqtt_pb2.MapReport()
+        report.latitude_i = int(48.1 * 1e7)
+        report.longitude_i = int(11.5 * 1e7)
+        report.altitude = 500
+        report.position_precision = 14
+        report.has_opted_report_location = True
+        _insert_packet(
+            conn,
+            now,
+            src=100,
+            portnum=73,
+            portnum_name="MAP_REPORT_APP",
+            payload=bytes(report.SerializeToString()),
+        )
+        conn.commit()
+        conn.close()
+        capture_rollups.refresh(sqlite3.connect(rolled_db))
+
+        conn = sqlite3.connect(rolled_db)
+        row = conn.execute(
+            "SELECT latitude, longitude, altitude FROM node_latest_position"
+            " WHERE node_id = 100"
+        ).fetchone()
+        conn.close()
+        assert row[0] == pytest.approx(48.1)
+        assert row[1] == pytest.approx(11.5)
+        assert row[2] == 500
+
 
 class TestPruneLockstep:
     def test_prune_removes_only_expired_buckets(self, rolled_db, monkeypatch):

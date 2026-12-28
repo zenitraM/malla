@@ -26,6 +26,7 @@ from .config import AppConfig, get_config
 # Optional CORS support will be checked inline
 # Import configuration and database setup
 from .database.connection import init_database, required_tables_missing
+from .logging_setup import configure_logging
 from .migrations import Phase, run_migrations
 from .migrations.derived import PLANNER_STATS
 from .routes import register_routes
@@ -38,12 +39,7 @@ from .utils.node_utils import (
     stop_cache_cleanup,
 )
 
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    handlers=[logging.FileHandler("app.log"), logging.StreamHandler(sys.stdout)],
-)
+configure_logging()
 
 logger = logging.getLogger(__name__)
 
@@ -257,6 +253,8 @@ def create_app(cfg: AppConfig | None = None):  # noqa: D401
     app.config["SECRET_KEY"] = cfg.secret_key
     app.config["_CREATOR_PID"] = os.getpid()
     app.config["DATABASE_FILE"] = cfg.database_file
+    app.config["DATABASE_URL"] = cfg.database_url
+    app.config["DATABASE_BACKEND"] = cfg.database_backend
 
     # Ensure helper modules relying on env-var fallback pick up the correct DB
     # path in contexts where they cannot access Flask's app.config (e.g.
@@ -403,14 +401,20 @@ def create_app(cfg: AppConfig | None = None):  # noqa: D401
     # sqlite_stat1 the planner mis-scales plans on a big database. The check
     # is a cheap marker/stats read; the thread no-ops when capture ran.
     try:
-        _db_file = str(app.config.get("DATABASE_FILE") or "")
-        _check = sqlite3.connect(_db_file, timeout=5.0)
-        try:
-            _planner_pending = PLANNER_STATS.pending(_check, None)
-        finally:
-            _check.close()
-        if _planner_pending:
-            _spawn_planner_stats_bootstrap(_db_file)
+        from .database.backend import using_postgres
+
+        if not using_postgres():
+            _db_file = str(app.config.get("DATABASE_FILE") or "")
+            _check = sqlite3.connect(_db_file, timeout=5.0)
+            try:
+                _planner_pending = PLANNER_STATS.pending(_check, None)
+            finally:
+                _check.close()
+            if (
+                _planner_pending
+                and os.environ.get("MALLA_DISABLE_PLANNER_STATS_BOOTSTRAP") != "1"
+            ):
+                _spawn_planner_stats_bootstrap(_db_file)
     except Exception as exc:  # noqa: BLE001 - must not block app creation
         logger.debug("Planner-stats bootstrap check skipped: %s", exc)
 
@@ -426,7 +430,8 @@ def create_app(cfg: AppConfig | None = None):  # noqa: D401
             capture_rollups.run_boot_refresh(db_path)
         except Exception as exc:  # noqa: BLE001 - never block startup
             logger.warning("Rollup boot refresh failed: %s", exc)
-        capture_rollups.ensure_refresh_thread(db_path)
+        if os.environ.get("MALLA_DISABLE_ROLLUP_REFRESH_THREAD") != "1":
+            capture_rollups.ensure_refresh_thread(db_path)
 
     # Start periodic cache cleanup for node names
     logger.info("Starting node name cache cleanup background thread")

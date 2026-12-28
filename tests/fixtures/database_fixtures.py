@@ -37,7 +37,11 @@ class DatabaseFixtures:
         """Create a complete test database with fixture data."""
         logger.info(f"Creating test database at {db_path}")
 
-        with sqlite3.connect(db_path) as conn:
+        # sqlite3's connection context manager commits but does not close.
+        # Leaving the handle open keeps the file locked on Windows, so the
+        # temp-database fixture cannot unlink it during teardown.
+        conn = sqlite3.connect(db_path)
+        try:
             cursor = conn.cursor()
 
             # Create the schema
@@ -61,6 +65,8 @@ class DatabaseFixtures:
             self._insert_packets(cursor)
 
             conn.commit()
+        finally:
+            conn.close()
 
         logger.info(
             f"Test database created with {len(self.test_packets) + len(self.test_traceroutes)} packets and {len(self.test_nodes)} nodes"

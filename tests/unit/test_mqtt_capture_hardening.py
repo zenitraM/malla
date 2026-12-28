@@ -231,7 +231,7 @@ class TestLogSanitisationEndToEnd:
 
         msg = build_nodeinfo_message(long_name="EVE\nFORGED LOG LINE")
 
-        with caplog.at_level("INFO"):
+        with caplog.at_level("DEBUG"):
             mqtt_capture.on_message(None, None, msg)
 
         # The raw name (with its newline) never appears in the log.
@@ -254,7 +254,7 @@ class TestLogSanitisationEndToEnd:
 
         msg = build_nodeinfo_message(long_name="EVE\x1b[31mRED")
 
-        with caplog.at_level("INFO"):
+        with caplog.at_level("DEBUG"):
             mqtt_capture.on_message(None, None, msg)
 
         assert "\x1b" not in caplog.text
@@ -270,7 +270,7 @@ class TestLogSanitisationEndToEnd:
 
         msg = build_text_message()
 
-        with caplog.at_level("INFO"):
+        with caplog.at_level("DEBUG"):
             mqtt_capture.on_message(None, None, msg)
 
         assert "EVE\nFORGED" not in caplog.text
@@ -299,7 +299,7 @@ class TestLogSanitisationEndToEnd:
         service_envelope.packet.CopyFrom(mesh_packet)
         msg.payload = service_envelope.SerializeToString()
 
-        with caplog.at_level("INFO"):
+        with caplog.at_level("DEBUG"):
             mqtt_capture.on_message(None, None, msg)
 
         assert "hello\nFORGED" not in caplog.text

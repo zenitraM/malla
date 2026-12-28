@@ -67,6 +67,7 @@ class DashboardSummaryService:
         totals["gateway_count_24h"] = GatewayService.get_gateway_count(hours=24)
         totals["gateway_count_all"] = GatewayService.get_gateway_count(hours=None)
 
+        node_stats = analytics.get("node_statistics") or {}
         return {
             "range": range_key,
             "tz_offset": tz_offset,
@@ -75,6 +76,13 @@ class DashboardSummaryService:
                 "granularity": timeline.get("granularity"),
                 "buckets": timeline.get("buckets", []),
                 "pending": timeline.get("pending", False),
+            },
+            "activity_distribution": node_stats.get("activity_distribution")
+            or {
+                "very_active": 0,
+                "moderately_active": 0,
+                "lightly_active": 0,
+                "inactive": 0,
             },
             "top_nodes": top_nodes,
             "signal_quality": analytics.get("signal_quality", {}),

@@ -24,7 +24,7 @@ from ..models.traceroute import (
 from ..services.location_service import LocationService
 from ..utils.node_utils import get_bulk_node_names
 from ..utils.signal_quality import is_plausible_traceroute_snr
-from ..utils.traceroute_utils import parse_traceroute_payload
+from ..database.derived_reads import route_data_from_packet
 
 logger = logging.getLogger(__name__)
 
@@ -211,8 +211,8 @@ class TracerouteService:
                     successful_traceroutes += 1
 
                     # Parse route data
-                    if tr["raw_payload"]:
-                        route_data = parse_traceroute_payload(tr["raw_payload"])
+                    if tr.get("route_data") or tr.get("raw_payload"):
+                        route_data = route_data_from_packet(tr)
 
                         if route_data["route_back"]:
                             traceroutes_with_return += 1
@@ -314,8 +314,10 @@ class TracerouteService:
             directional_patterns: dict[tuple[int, int, tuple[int, ...]], int] = {}
 
             for tr in result["packets"]:
-                if tr["raw_payload"] and tr["processed_successfully"]:
-                    route_data = parse_traceroute_payload(tr["raw_payload"])
+                if (tr.get("route_data") or tr.get("raw_payload")) and tr[
+                    "processed_successfully"
+                ]:
+                    route_data = route_data_from_packet(tr)
 
                     # Create pattern key (normalized)
                     route_nodes = tuple(route_data["route_nodes"])
@@ -437,8 +439,8 @@ class TracerouteService:
             )
 
             for tr in all_traceroutes["packets"]:
-                if tr["raw_payload"]:
-                    route_data = parse_traceroute_payload(tr["raw_payload"])
+                if tr.get("route_data") or tr.get("raw_payload"):
+                    route_data = route_data_from_packet(tr)
                     if node_id in route_data.get("route_nodes", []):
                         participation_count += 1
 
@@ -816,7 +818,7 @@ class TracerouteService:
 
             # Process each traceroute packet
             for tr_data in packets:
-                if not tr_data["raw_payload"]:
+                if not tr_data.get("route_data") and not tr_data.get("raw_payload"):
                     continue
 
                 try:

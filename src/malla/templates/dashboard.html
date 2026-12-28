@@ -1307,24 +1307,12 @@ async function loadGatewayActivity({ silent = true } = {}) {
 
 async function loadNodeActivityDistribution({ silent = true } = {}) {
     try {
-        const nodes = await pagedV1(`${V1}/nodes?order=desc`, { maxPages: 20 });
-        let very = 0, moderate = 0, light = 0;
-        nodes.forEach(n => {
-            const c = n.packet_count_24h ?? 0;
-            if (c > 100) very += 1;
-            else if (c > 10) moderate += 1;
-            else if (c > 0) light += 1;
-        });
-        const seen7d = (lastSummary && lastSummary.totals && lastSummary.totals.nodes_seen_7d) || 0;
-        const inactive = Math.max(seen7d - (very + moderate + light), 0);
-        createNodeActivityChart({
-            activity_distribution: {
-                very_active: very,
-                moderately_active: moderate,
-                lightly_active: light,
-                inactive,
-            }
-        });
+        const distribution = lastSummary && lastSummary.activity_distribution;
+        if (!distribution) {
+            hideById('nodeActivityChartLoading');
+            return;
+        }
+        createNodeActivityChart({ activity_distribution: distribution });
     } catch (error) {
         hideById('nodeActivityChartLoading');
         if (!silent) console.error('Node activity load failed:', error);

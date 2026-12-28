@@ -7,6 +7,7 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 from src.malla.config import AppConfig
 from src.malla.web_ui import create_app
 from src.malla.wsgi import _build_gunicorn_config
+from tests.sqlite_cleanup import unlink_sqlite
 
 
 class TestTrustedProxyConfig:
@@ -56,7 +57,7 @@ class TestProxyFixMiddleware:
         finally:
             import os
 
-            os.unlink(db_path)
+            unlink_sqlite(db_path)
 
     def test_proxy_fix_applied_when_configured(self):
         app, db_path = self._make_app(trusted_proxy_ips="10.89.0.90")
@@ -65,7 +66,7 @@ class TestProxyFixMiddleware:
         finally:
             import os
 
-            os.unlink(db_path)
+            unlink_sqlite(db_path)
 
     def test_proxy_fix_uses_single_hop(self):
         app, db_path = self._make_app(trusted_proxy_ips="10.89.0.90")
@@ -75,7 +76,7 @@ class TestProxyFixMiddleware:
         finally:
             import os
 
-            os.unlink(db_path)
+            unlink_sqlite(db_path)
 
     def test_trusted_proxy_rewrites_remote_addr_from_x_forwarded_for(self):
         app, db_path = self._make_app(trusted_proxy_ips="10.89.0.90")
@@ -100,7 +101,7 @@ class TestProxyFixMiddleware:
         finally:
             import os
 
-            os.unlink(db_path)
+            unlink_sqlite(db_path)
 
     def test_trusted_proxy_rewrites_remote_addr_from_configured_header(self):
         app, db_path = self._make_app(
@@ -127,7 +128,7 @@ class TestProxyFixMiddleware:
         finally:
             import os
 
-            os.unlink(db_path)
+            unlink_sqlite(db_path)
 
     def test_untrusted_peer_does_not_rewrite_remote_addr(self):
         app, db_path = self._make_app(
@@ -154,7 +155,7 @@ class TestProxyFixMiddleware:
         finally:
             import os
 
-            os.unlink(db_path)
+            unlink_sqlite(db_path)
 
     def test_proxy_fix_respects_x_forwarded_proto(self):
         app, db_path = self._make_app(trusted_proxy_ips="10.89.0.90")
@@ -178,7 +179,7 @@ class TestProxyFixMiddleware:
         finally:
             import os
 
-            os.unlink(db_path)
+            unlink_sqlite(db_path)
 
 
 def test_gunicorn_uses_trusted_proxy_ips():

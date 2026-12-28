@@ -16,6 +16,7 @@ import pytest
 from src.malla.config import AppConfig
 from src.malla.web_ui import create_app
 from tests.fixtures.database_fixtures import DatabaseFixtures
+from tests.sqlite_cleanup import unlink_sqlite
 
 A = 999001
 B = 999002
@@ -90,7 +91,7 @@ def link_client(monkeypatch):
             yield client, db_path
     finally:
         try:
-            os.unlink(db_path)
+            unlink_sqlite(db_path)
         except FileNotFoundError:
             pass
 

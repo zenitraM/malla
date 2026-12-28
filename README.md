@@ -88,6 +88,32 @@ The easiest way to run Malla is using Docker. Pre-built images are available fro
 5. **Access the web UI:**
    - Open http://localhost:5008 in your browser
 
+**PostgreSQL / TimescaleDB (optional):**
+SQLite remains the default. To run capture and web against PostgreSQL 18 with TimescaleDB 2.32.3:
+
+```bash
+# .env
+MALLA_DATABASE_BACKEND=postgres
+MALLA_DATABASE_URL=postgresql://malla:malla@timescaledb:5432/malla
+
+docker-compose --profile timescale up -d
+```
+
+`malla-capture` creates the schema on first start. Existing SQLite files are left unchanged.
+
+To copy a stopped SQLite database into PostgreSQL:
+
+```bash
+malla-migrate-to-postgres --sqlite meshtastic_history.db --url postgresql://malla:malla@127.0.0.1:5432/malla
+# inspect only:
+malla-migrate-to-postgres --sqlite meshtastic_history.db --dry-run
+```
+
+The copy keeps packet ids, converts SQLite 0/1 flags to booleans, and writes `observed_at` from `timestamp` so Timescale can place each row in the right chunk. Non-numeric `mesh_packet_id` values are hashed to a stable integer and logged. If the destination already holds packets, pass `--replace` to truncate Malla tables first.
+
+**Optional decoded history tables:**
+`packet_history` stays the raw archive and the durable queue for optional decoded tables. An instance can additionally store receptions, telemetry, positions, traceroutes and MapReports. Each table has its own enable flag, TTL and node filter (`*_node_ids` allowlist or `*_name_regex`). Empty filters keep every node. Default decode is an async worker (`derived_decode_mode=background`). `live` and `both` remain available. After a migration or after turning a flag on, run `malla-backfill-derived`. Once a derived table holds rows, the UI reads that table for the matching views (location history and historical map windows from `position_fix`, telemetry charts from `telemetry_reading`, traceroute routes from `traceroute_hop`, reception/signal views from `packet_reception`, firmware from `map_report`). Empty derived tables keep the SQLite `packet_history` fallback. Official `/2/map/` reports are documented in [docs/map-report.md](docs/map-report.md).
+
 **For development with local code changes:**
 ```bash
 # Edit docker-compose.yml to uncomment the 'build: .' lines
@@ -332,7 +358,8 @@ The following keys are recognised:
 | `host`          | str    | `"0.0.0.0"`                              | Interface to bind the web server to.          | `MALLA_HOST` |
 | `port`          | int    | `5008`                                   | TCP port for the web server.                  | `MALLA_PORT` |
 | `debug`         | bool   | `false`                                  | Run Flask in debug mode (unsafe for prod!).   | `MALLA_DEBUG` |
-| `log_level`     | str    | `"INFO"`                                 | Logging level (DEBUG, INFO, WARNING, ERROR, CRITICAL). | `MALLA_LOG_LEVEL` |
+| `log_level`     | str    | `"INFO"`                                 | Logging level (DEBUG, INFO, WARNING, ERROR, CRITICAL). Packet contents are logged at DEBUG. | `MALLA_LOG_LEVEL` |
+| `log_file`      | str    | `""`                                     | Optional rotating log file. Empty logs to stdout only. When set, the file rotates at 10 MiB and keeps 5 backups. | `MALLA_LOG_FILE` |
 | `mqtt_broker_address` | str | `"127.0.0.1"`                      | MQTT broker hostname or IP address.           | `MALLA_MQTT_BROKER_ADDRESS` |
 | `mqtt_port`     | int    | `1883`                                   | MQTT broker port.                              | `MALLA_MQTT_PORT` |
 | `mqtt_username` | str    | `""`                                     | MQTT broker username (optional).               | `MALLA_MQTT_USERNAME` |
@@ -342,6 +369,13 @@ The following keys are recognised:
 | `mqtt_client_id`    | str | `""`                                     | MQTT client ID. Leave empty for a randomly generated ID (recommended). | `MALLA_MQTT_CLIENT_ID` |
 | `default_channel_key` | str | `"1PG7OiApB1nwvP+rz05pAQ=="`         | Default channel key(s) for decryption (base64). Supports comma-separated list of keys - each will be tried in order until successful. | `MALLA_DEFAULT_CHANNEL_KEY` |
 | `data_retention_hours` | int | `0`                                     | Number of hours after which to delete old data (0 = never delete). Automatically cleans up packet_history and node_info records older than specified hours. | `MALLA_DATA_RETENTION_HOURS` |
+| `store_packet_reception` | bool | `false` | Store decoded gateway receptions without payload blobs. | `MALLA_STORE_PACKET_RECEPTION` |
+| `store_telemetry` | bool | `false` | Store every decoded telemetry field. | `MALLA_STORE_TELEMETRY` |
+| `store_position` | bool | `false` | Store every decoded position, including opted-in MapReport locations. | `MALLA_STORE_POSITION` |
+| `store_traceroute` | bool | `false` | Store decoded traceroute hops. | `MALLA_STORE_TRACEROUTE` |
+| `store_map_report` | bool | `false` | Store decoded `/2/map/` MapReports, including firmware. | `MALLA_STORE_MAP_REPORT` |
+| `derived_decode_mode` | str | `"background"` | `background` (worker), `live` or `both`. | `MALLA_DERIVED_DECODE_MODE` |
+| `derived_backfill_batch` | int | `2000` | packet_history rows decoded per worker chunk (clamped to 50–5000). | `MALLA_DERIVED_BACKFILL_BATCH` |
 | `trusted_proxy_ips` | str | `null`                              | Comma-separated IPs of trusted reverse proxies. Malla only trusts the configured client-IP header from these exact peers. When running via Gunicorn, these same IPs are passed to `forwarded_allow_ips` so only those peers can forward headers. | `MALLA_TRUSTED_PROXY_IPS` |
 | `trusted_proxy_client_ip_header` | str | `"X-Forwarded-For"`         | Header used to derive the real client IP from a trusted proxy. Recommended for Anubis: `X-Real-IP`. | `MALLA_TRUSTED_PROXY_CLIENT_IP_HEADER` |
 | `otlp_endpoint` | str    | `null`                              | OpenTelemetry endpoint for sending traces (e.g. `http://localhost:4317`). | `MALLA_OTLP_ENDPOINT` |

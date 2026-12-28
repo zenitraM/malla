@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from ..utils.signal_quality import is_plausible_rssi, is_plausible_snr
-from . import get_db_connection
+from . import dialect, get_db_connection
 
 logger = logging.getLogger(__name__)
 
@@ -138,7 +138,7 @@ class PacketRepositoryOptimized:
                         id, timestamp, from_node_id, to_node_id, portnum, portnum_name,
                         gateway_id, mesh_packet_id, rssi, snr, hop_limit, hop_start,
                         payload_length, processed_successfully,
-                        datetime(timestamp, 'unixepoch') as timestamp_str,
+                        {dialect.unix_datetime("timestamp")} as timestamp_str,
                         (hop_start - hop_limit) as hop_count
                     FROM packet_history
                     {where_clause}
@@ -334,7 +334,7 @@ class PacketRepositoryOptimized:
                         payload_length, processed_successfully, raw_payload,
                         via_mqtt, want_ack, priority, delayed, channel_index, rx_time,
                         pki_encrypted, next_hop, relay_node, tx_after,
-                        datetime(timestamp, 'unixepoch') as timestamp_str,
+                        {dialect.unix_datetime("timestamp")} as timestamp_str,
                         (hop_start - hop_limit) as hop_count
                     FROM packet_history
                     {where_clause}

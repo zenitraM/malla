@@ -83,6 +83,18 @@ def main(argv: list[str] | None = None) -> int:
         format="%(asctime)s %(levelname)s %(message)s",
     )
 
+    from ..database.backend import database_url, using_postgres
+
+    if using_postgres():
+        from ..database.pg_schema import bootstrap_postgres
+
+        if args.list or args.dry_run:
+            print("postgres: schema is applied by bootstrap; no SQLite migration list")
+            return 0
+        bootstrap_postgres(database_url())
+        print("postgres: schema ready")
+        return 0
+
     db_path = args.database or get_config().database_file
 
     if args.list:

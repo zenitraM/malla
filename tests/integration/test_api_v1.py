@@ -122,11 +122,15 @@ class TestApiV1Envelope:
             "range",
             "totals",
             "activity",
+            "activity_distribution",
             "top_nodes",
             "signal_quality",
             "transport_types",
         ):
             assert key in data
+        dist = data["activity_distribution"]
+        for key in ("very_active", "moderately_active", "lightly_active", "inactive"):
+            assert isinstance(dist[key], int)
         totals = data["totals"]
         for key in (
             "total_nodes",

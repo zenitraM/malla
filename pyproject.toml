@@ -51,6 +51,7 @@ dependencies = [
     "opentelemetry-instrumentation-logging>=0.45b0",
     "opentelemetry-instrumentation-requests>=0.45b0",
     "opentelemetry-instrumentation-system-metrics>=0.45b0",
+    "psycopg[binary]>=3.2.0",
 ]
 
 [project.urls]
@@ -64,6 +65,8 @@ malla-web = "malla.web_ui:main"
 malla-web-gunicorn = "malla.wsgi:main"
 malla-capture = "malla.mqtt_capture:main"
 malla-migrate = "malla.migrations.cli:main"
+malla-migrate-to-postgres = "malla.database.sqlite_to_postgres:main"
+malla-backfill-derived = "malla.derived_backfill:main"
 
 [project.optional-dependencies]
 dev = [

@@ -60,6 +60,10 @@ def _apply_connection_pragmas(cursor: sqlite3.Cursor) -> None:
 
 def ensure_wal_mode(db_path: str) -> None:
     """Enable WAL mode once, at process startup, on a dedicated connection."""
+    from malla.database.backend import using_postgres
+
+    if using_postgres():
+        return
     conn = sqlite3.connect(db_path, timeout=30.0)
     try:
         conn.execute("PRAGMA journal_mode=WAL")
@@ -94,13 +98,36 @@ def _resolve_db_path() -> str:
     )
 
 
-def get_db_connection() -> sqlite3.Connection:
+def connect_database(*, timeout: float = 30.0, db_path: str | None = None) -> Any:
+    """Open a SQLite or PostgreSQL connection for capture and rollup writers."""
+    from malla.database.backend import database_url, using_postgres
+
+    if using_postgres():
+        from malla.database.pg import connect_postgres
+
+        conn = connect_postgres(database_url(), timeout=timeout)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    conn = sqlite3.connect(db_path or _resolve_db_path(), timeout=timeout)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def get_db_connection() -> Any:
     """
     Get a connection to the SQLite database with proper concurrency configuration.
 
     Returns:
         sqlite3.Connection: Database connection with row factory set and WAL mode enabled
     """
+    from malla.database.backend import database_url, using_postgres
+
+    if using_postgres():
+        from malla.database.pg import connect_postgres
+
+        return connect_postgres(database_url())
+
     db_path = _resolve_db_path()
 
     # A freshly created connection reads the shared WAL-index (-shm) on its
@@ -155,11 +182,10 @@ REQUIRED_TABLES: tuple[str, ...] = (
 
 
 def _present_required_tables(cursor: sqlite3.Cursor) -> set[str]:
+    from malla.database.dialect import tables_in_sql
+
     placeholders = ",".join("?" * len(REQUIRED_TABLES))
-    cursor.execute(
-        f"SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ({placeholders})",
-        REQUIRED_TABLES,
-    )
+    cursor.execute(tables_in_sql(placeholders), REQUIRED_TABLES)
     return {row[0] for row in cursor.fetchall()}
 
 
@@ -172,6 +198,21 @@ def required_tables_missing(db_path: str | None = None) -> list[str] | None:
     caller should keep its default handling instead of trusting the check.
     An empty list means the database is initialized.
     """
+    from malla.database.backend import using_postgres
+
+    if using_postgres():
+        try:
+            conn = get_db_connection()
+        except Exception:  # noqa: BLE001 - same contract as the SQLite probe
+            return None
+        try:
+            present = _present_required_tables(conn.cursor())
+        except Exception:  # noqa: BLE001
+            return None
+        finally:
+            conn.close()
+        return [table for table in REQUIRED_TABLES if table not in present]
+
     path = db_path or _resolve_db_path()
     try:
         conn = sqlite3.connect(path, timeout=5.0)
@@ -207,13 +248,28 @@ def pinned_index_available(name: str) -> bool:
     cached = _pinned_index_state.get(name)
     if cached and now - cached[0] < _PINNED_INDEX_CACHE_TTL_SECONDS:
         return cached[1]
+    from malla.database.backend import using_postgres
+
+    if using_postgres():
+        try:
+            conn = get_db_connection()
+            try:
+                from malla.database.dialect import index_exists_sql
+
+                row = conn.execute(index_exists_sql(), (name,)).fetchone()
+            finally:
+                conn.close()
+            available = row is not None
+        except Exception:  # noqa: BLE001
+            available = False
+        _pinned_index_state[name] = (now, available)
+        return available
     try:
         conn = sqlite3.connect(_resolve_db_path(), timeout=5.0)
         try:
-            row = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?",
-                (name,),
-            ).fetchone()
+            from malla.database.dialect import index_exists_sql
+
+            row = conn.execute(index_exists_sql(), (name,)).fetchone()
         finally:
             conn.close()
         available = row is not None
@@ -238,6 +294,36 @@ def init_database() -> None:
     ``malla.database.statistics``. An uninitialized database is reported
     clearly here instead of failing one request at a time.
     """
+    from malla.database.backend import backend_name, database_url, using_postgres
+
+    if using_postgres():
+        logger.info("Initializing database connection to PostgreSQL")
+        try:
+            conn = get_db_connection()
+            cursor = conn.cursor()
+            present = _present_required_tables(cursor)
+            from malla.database.dialect import table_count_sql
+
+            cursor.execute(table_count_sql())
+            table_count = cursor.fetchone()[0]
+            conn.close()
+            logger.info(
+                "Database connection successful - backend=%s tables=%s url_set=%s",
+                backend_name(),
+                table_count,
+                bool(database_url()),
+            )
+            missing = [table for table in REQUIRED_TABLES if table not in present]
+            if missing:
+                logger.error(
+                    "Database is not initialized (missing %s). Start malla-capture once "
+                    "to create the PostgreSQL schema; requests will fail until then.",
+                    ", ".join(missing),
+                )
+        except Exception as e:
+            logger.error(f"Database initialization failed: {e}")
+        return
+
     db_path = _resolve_db_path()
 
     logger.info(f"Initializing database connection to: {db_path}")
@@ -254,7 +340,9 @@ def init_database() -> None:
         cursor = conn.cursor()
         present = _present_required_tables(cursor)
         missing_idx = missing_indexes(conn)
-        cursor.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table'")
+        from malla.database.dialect import table_count_sql
+
+        cursor.execute(table_count_sql())
         table_count = cursor.fetchone()[0]
 
         # Check and log the journal mode
@@ -302,7 +390,9 @@ def check_database_tables() -> dict[str, Any]:
         cursor = conn.cursor()
 
         # Get all tables
-        cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        from malla.database.dialect import list_tables_sql
+
+        cursor.execute(list_tables_sql())
         all_tables = [row[0] for row in cursor.fetchall()]
 
         # Check each expected table

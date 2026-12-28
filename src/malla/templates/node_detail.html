@@ -67,6 +67,7 @@
                         <span class="text-secondary-emphasis">({{ node.last_seen_relative }})</span>
                     </span>
                     {% if node.hw_model %}<span>Hardware <strong>{{ node.hw_model }}</strong></span>{% endif %}
+                    {% if node.firmware_version %}<span>Firmware <strong>{{ node.firmware_version }}</strong></span>{% endif %}
                     {% if node.role %}<span>Role <strong>{{ node.role }}</strong></span>{% endif %}
                 </div>
             </div>
@@ -135,6 +136,12 @@
                                     <td>{{ node.hw_model }}</td>
                                 </tr>
                                 {% endif %}
+                                {% if node.firmware_version %}
+                                <tr>
+                                    <th>Firmware:</th>
+                                    <td>{{ node.firmware_version }}</td>
+                                </tr>
+                                {% endif %}
                                 {% if node.role %}
                                 <tr>
                                     <th>Role:</th>
@@ -200,11 +207,11 @@
                                 <tr>
                                     <th>Firmware Version:</th>
                                     <td>
-                                        <span class="text-muted">Not available</span>
-                                        <i class="bi bi-info-circle text-muted ms-1"
-                                           data-bs-toggle="tooltip"
-                                           data-bs-placement="top"
-                                           title="Firmware version information is not transmitted in standard nodeinfo packets. It would require admin access to query device metadata."></i>
+                                        {% if node.firmware_version %}
+                                            {{ node.firmware_version }}
+                                        {% else %}
+                                            <span class="text-muted">Not available</span>
+                                        {% endif %}
                                     </td>
                                 </tr>
                                 <tr>

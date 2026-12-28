@@ -9,6 +9,7 @@ from typing import Any
 
 from flask import Blueprint, jsonify, request
 
+from ..database import dialect
 from ..database import (
     DashboardRepository,
     NodeRepository,
@@ -319,7 +320,8 @@ def api_nodes():
             conn = get_db_connection()
             cursor = conn.cursor()
             cursor.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name='node_info'"
+                dialect.table_exists_sql(),
+                ("node_info",),
             )
             db_ready = cursor.fetchone() is not None
             conn.close()
@@ -368,7 +370,8 @@ def api_nodes_search():
             conn = get_db_connection()
             cursor = conn.cursor()
             cursor.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name='node_info'"
+                dialect.table_exists_sql(),
+                ("node_info",),
             )
             db_ready = cursor.fetchone() is not None
             conn.close()
@@ -1049,14 +1052,14 @@ def api_traceroute_hops_nodes():
                 ni.long_name,
                 ni.short_name,
                 ni.hw_model,
-                printf('!%08x', te.node_id) as hex_id,
+                """ + dialect.node_hex('te.node_id') + """ as hex_id,
                 p.latitude,
                 p.longitude,
                 p.altitude
             FROM traceroute_endpoint te
             LEFT JOIN node_info ni ON ni.node_id = te.node_id
             LEFT JOIN node_latest_position p ON p.node_id = te.node_id
-            ORDER BY LOWER(COALESCE(ni.long_name, printf('!%08x', te.node_id))) COLLATE NOCASE
+            ORDER BY LOWER(COALESCE(ni.long_name, """ + dialect.node_hex('te.node_id') + """))
         """
 
         cursor.execute(query)

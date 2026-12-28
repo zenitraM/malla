@@ -568,10 +568,33 @@ CAPTURE_ROLLUP_TABLES = Migration(
     pending=_capture_rollup_tables_pending,
 )
 
+def _derived_history_tables_pending(conn: sqlite3.Connection, _wm: Watermark) -> bool:
+    present = tables(conn)
+    from ..database.derived_schema import DERIVED_TABLE_NAMES
+
+    return any(name not in present for name in DERIVED_TABLE_NAMES)
+
+
+def _apply_derived_history_tables(conn: sqlite3.Connection, _wm: Watermark) -> Watermark:
+    from ..database.derived_schema import ensure_sqlite_schema
+
+    ensure_sqlite_schema(conn)
+    return None
+
+
+DERIVED_HISTORY_TABLES = Migration(
+    name="derived_history_tables",
+    phase=Phase.SCHEMA,
+    apply=_apply_derived_history_tables,
+    description="optional decoded reception/telemetry/position/traceroute/map_report tables",
+    pending=_derived_history_tables_pending,
+)
+
 SCHEMA_MIGRATIONS: tuple[Migration, ...] = (
     CORE_TABLES,
     ACTIVITY_QUARTER_TABLES_MIGRATION,
     DROP_ACTIVITY_DAILY_ROLLUP,
     CAPTURE_ROLLUP_TABLES,
+    DERIVED_HISTORY_TABLES,
 )
 BLOCKING_MIGRATIONS: tuple[Migration, ...] = (CORE_INDEXES,)
